@@ -440,6 +440,14 @@ compiled ABI. See [metric semantics](../../docs/METRICS.md#strategy-lab-mtm-draw
 
 ## Parquet and S07 Off
 
+Current working inputs share `data/parquet-data/market-data/` (broad crypto) and
+`market-data-extended/` (separate archive). Pass the specific pack through
+`--data-root`; coordinate applications because provider reads still use exclusive
+locks. Verified relocation retains consumed pins; new data is not a substitute
+for a changed historical consumed interval. Auxiliary snapshots under the same
+parent do not enable Funding/OI execution here. The separate MOEX provider format
+is unsupported by Strategy Lab preparation/execution and refuses at schema admission.
+
 | Request | Input/execution | Dataset | Reader/report |
 | --- | --- | --- | --- |
 | `strategy_lab_runspec_v1` | Existing CSV and certified S03/S06 | `strategy_lab_dataset_v2`, 21 metrics | Existing analysis/allocation v1 |

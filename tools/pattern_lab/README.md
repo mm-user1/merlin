@@ -35,7 +35,7 @@ The pack reader, manifest validation, locking, update transactions, exchange
 adapters and collector now live in `src/data_provider/`. See the
 [shared-package reference](../../src/data_provider/README.md). Merlin can consume
 this package without importing Pattern Lab. Research orchestration, NPZ import,
-auxiliary data and reports remain here. Use independently managed physical roots;
+auxiliary data and reports remain here. Working datasets share `data/parquet-data/`;
 there is no automatic copying or synchronization, and same-root exclusive locking
 is unchanged.
 
@@ -318,10 +318,10 @@ escapes are rejected on every platform.
 ### Working dataset organization
 
 The owner's local working datasets use stable, date-free roots beneath
-`docs/_work/pattern-lab-data/`:
+`data/parquet-data/`:
 
 ```text
-pattern-lab-data/
+parquet-data/
   README.md
   DATA_LOCATIONS.md
   market-data/                  OHLCV pack root passed to readers/collectors
@@ -333,6 +333,8 @@ pattern-lab-data/
   auxiliary/
     funding-bybit/             independent sealed Funding snapshot
     oi-bybit-5m/               independent sealed 5min OI snapshot
+  market-data-extended/        separate archival crypto union, not collector-managed
+  _replay/auxiliary/           exact retired generations required for historical replay
   _staging/                    temporary acquisition/migration outputs only
 ```
 
@@ -348,8 +350,16 @@ verify it before replacing an idle working snapshot. A stable path is not an
 immutable identity: new requests must bind the current snapshot content IDs.
 Splitting a combined snapshot changes snapshot IDs but can preserve every series
 file and series ID exactly. Do not rewrite historical request pins or reports.
-Local path changes do not automatically synchronize a VPS or Merlin's separate
-data/configuration. Check the actual host's roots before launching work.
+Local path changes do not automatically synchronize another host or rewrite saved
+configuration. Use supported root overrides with original pins. Historical combined
+auxiliary reconstruction needs its exact retired members and original root metadata;
+opening an offline report is not proof of external-input replay. Shared-root readers
+remain exclusive; coordinate applications and writers before maintenance.
+
+The shared provider's separate MOEX API supports dated 5m inputs and calendar-aware
+1h/2h/4h/1D preparation; see [its schema/API](../../src/data_provider/README.md#moex-data-foundation).
+Current Pattern Lab studies/accounts still refuse that market. No MOEX collector,
+execution, study integration or populated production root is implied.
 
 ## Parquet schema v1
 
@@ -1433,7 +1443,7 @@ from tools.pattern_lab import study
 
 result = study.run_study(
     request="tools/pattern_lab/configs/example_study_two_green_30m.json",
-    data_root="docs/_work/pattern-lab-data/market-data",
+    data_root="data/parquet-data/market-data",
     output_root="runs/two-green-30m",
     workers=1,
 )

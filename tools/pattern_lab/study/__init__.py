@@ -10,7 +10,7 @@ from a declared, verified source generation.
 
     result = study.run_study(
         request="tools/pattern_lab/configs/example_study_two_green_30m.json",
-        data_root="docs/_work/pattern-lab-data",
+        data_root="data/parquet-data/market-data",
         output_root="runs/two-green-30m",
         workers=1,
     )

@@ -326,8 +326,17 @@ Permission errors do not authorize changing permissions.
 Merlin serializes its own readers per resolved root with bounded, cancellable
 local waiting. Other processes retain the provider's fail-fast exclusive OS lock.
 Pending collector transactions require explicit recovery or abort before use.
-Use separate physical Merlin and Pattern Lab roots; no automatic synchronization
-or shared-reader locking is introduced.
+Working inputs share `data/parquet-data/`: broad `market-data`, archival
+`market-data-extended` and separate sealed `auxiliary/` snapshots. Coordinate
+applications and writers; no automatic synchronization or shared-reader locking
+is introduced. Replay-only historical auxiliary generations live under `_replay/`.
+Use Locate Pack/root overrides with original pins; never substitute a newer
+auxiliary snapshot for an older content ID. No saved Queue, Preset or run is rewritten.
+
+The separate `merlin.moex-market-pack.v1` provider format is research input only.
+Merlin and Strategy Lab execution/preparation continue to reject it with
+`unsupported_market`; price readability does not imply supported MOEX accounts.
+No live MOEX collector or production history is supplied by this foundation.
 
 The [shared provider](../src/data_provider/README.md) and
 [pack contract](../tools/pattern_lab/README.md#pack-layout) own the existing format:

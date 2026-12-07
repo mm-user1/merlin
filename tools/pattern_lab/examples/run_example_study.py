@@ -8,7 +8,7 @@ built-in condition and the built-in fixed-horizon/path model.
 Run it from the repository root with your own verified pack:
 
     python -m tools.pattern_lab.examples.run_example_study \\
-        --data-root docs/_work/pattern-lab-data \\
+        --data-root data/parquet-data/market-data \\
         --output-root /tmp/pattern-lab-example-run \\
         --instrument OKX_LINK-USDT-SWAP \\
         --start 2025-07-01T00:00:00Z --end 2025-08-01T00:00:00Z \\

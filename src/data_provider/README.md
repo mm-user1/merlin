@@ -4,7 +4,8 @@ Merlin's [Parquet integration](../../docs/PARQUET_INPUTS.md) consumes this API w
 strict target continuity in `core.data_input`, explicit prepared-frame transport
 and application replay pins. That integration does not change shared reader bytes,
 pack schemas, fingerprints, collector behavior or research attribution generations.
-Keep separate physical packs for independent Merlin and Pattern Lab operation.
+The maintained working inputs share `data/parquet-data/`. Coordinate applications
+and writers: same-root reads remain exclusive and can report Busy.
 
 This package owns Parquet market-data packs: validation, bounded reads,
 resampling and fingerprints (`data`, `manifest`), exclusive process locks
@@ -48,7 +49,7 @@ remains authoritative for schemas, validation, bounded intervals, complete UTC
 resampling, no-fill gaps, exact input fingerprints, collector provenance and
 staged recovery. No storage or numerical policy changed in A1. Exclusive,
 nonblocking `.pack-lock` guards remain per resolved root; even readers require
-lock-file access. Use separate real roots for independent tools. No automatic
+lock-file access. Coordinate users of a shared root. No automatic
 data synchronization, shared-reader locks or strict target continuity policy
 is introduced here.
 
@@ -57,3 +58,156 @@ attribution. Runtime hashes use exact source bytes; scoped Git attributes retain
 LF. Historical artifacts keep their saved identities. Candidate-generation and
 offline compatibility rules belong to the
 [research guide](../../tools/pattern_lab/README.md#shared-data-provider-a1).
+
+## MOEX data foundation
+
+This separate offline route handles dated RFUD futures prices for MXI/CR/Si/BR,
+not financial execution. It does not collect data, infer historical completeness,
+create continuous contracts or dispatch through the legacy crypto APIs. Current
+Merlin, Strategy Lab and Pattern Lab study/account routes reject its manifest with
+`unsupported_market`, including mixed legacy/MOEX headers. The future production
+location is `data/parquet-data/market-data-moex/`; this patch does not populate it.
+
+```python
+from data_provider import moex_data, moex_publication
+
+# Only a new, absent root; records are explicit {card, context, rows} mappings.
+manifest = moex_publication.publish_pack(root, records, provenance=["fixture source"])
+moex_data.inspect_pack(root, verify=True)
+with moex_data.read_session(root) as session:
+    result = session.load_slice(instrumentId, start=startMs, end=endMs,
+                                warmupStart=warmupMs, timeframeMinutes=60)
+```
+
+All new request times are exact integer UTC epoch milliseconds, within
+1970-01-01 through 2100-01-01 and on the 5m grid; bounds are half-open. No rounding,
+implicit prefix fetch, network access or future price decoding. The supported
+timeframes are 5, 60, 120, 240 and 1440 minutes. `MoexSlice` holds `instrumentId`,
+`card`, bounded `base`, aggregated `bars`, aligned `warmupMask`/`decisionMask`,
+`diagnostics`, `inputIdentity`, physical `generationId` and reader `implementation`.
+Prices stay float64 and contract volumes int64, never legacy quote turnover.
+
+### Closed serialized schema
+
+Every object below has exactly the named keys; unknown fields/versions and duplicate
+JSON keys refuse. JSON metadata is at most 16 MiB per file, roster 1,024 contracts,
+10,000 trading dates per context, 128 revisions per date, 4,096 components per
+revision, 100,000 coverage spans and 2,000,000 price rows per member or requested
+base-grid interval. Price members are at most 2 GiB. Limits are admission ceilings,
+not a performance certification.
+
+- `manifest.json`: `schema="merlin.moex-market-pack.v1"`, `market="moexFutures"`,
+  `baseTimeframeMinutes=5`, `generationId`, `provenance` (source-reference strings),
+  `instruments` and `members`. An instrument entry is `{instrumentId, card, prices,
+  context}`. `members` maps every referenced relative path to `{bytes, sha256}`.
+- `card`: `{venue, engine, market, board, secId, family, listing, maturity,
+  dateEvidence, units, financial}`. Constants are MOEX/futures/forts/RFUD. `secId`
+  preserves case. Listing/maturity are ISO dates used as a dated discriminator.
+  `dateEvidence` is a nonempty array of `{kind,value,precision,source}`: kind is
+  listing/historyStart/maturity/lastTrading; precision date/instant/unknown.
+  Listing and maturity evidence are required; conflicting source observations
+  remain separate entries rather than silently replacing each other.
+- `units={price,volume}`: volume is `contracts`; price is `indexPoints` for MXI,
+  `RUBPerCNY` for CR, `RUBPer1000USD` for Si, `USDPerBarrel` for BR. These price
+  units do not supply a lot multiplier, RUB valuation or settlement model.
+  `financial={availability,references}` has availability unavailable/referenceOnly
+  and source-reference strings. Neither value certifies executable accounts.
+- `prices/<instrumentId>.parquet`: exact columns `timestamp`, `end`, `open`,
+  `high`, `low`, `close`, `volumeContracts`, `firstObservedMinuteOffset`,
+  `lastObservedMinuteOffset`, `tradingDate`, `blockStart`. Prices are float64,
+  tradingDate is an ISO-date string, every other column int64. Times are UTC ms;
+  end equals timestamp+300000. Offsets satisfy 0<=first<=last<=4 and explicitly
+  describe observed source trades; a covered empty bucket has no row. A late first
+  observation is retained. Block start references a declared maximal continuous
+  block; mixed-boundary observations remain quarantinable evidence.
+- `context/<instrumentId>.json`: `{calendar,coverage,assurance}`. Calendar is
+  `{mode,dates}`; mode reconstructedZeroLatency/evidencedAnnouncements. Each date
+  is `{tradingDate,revisions}`. Each revision has `{revisionId,supersedes,knownAt,
+  complete,components,sourceRefs}`. Components are ordered nonoverlapping
+  `{start,end,eligible,reason}` intervals. Each date explicitly states completeness.
+  Known-at chains have unique IDs, exact predecessor links and strictly increasing
+  integer clocks. Reconstruction has one revision, null knownAt and an explicit
+  research assumption; source retrieval time is not a feature clock.
+- Coverage is ordered `{start,end,state,reason}` spans, with state covered/unknown/
+  partialTail/mixedUnresolved. Unmentioned intervals are unknown. Assurance has
+  `{kind,provider,requestStart,requestEnd,overlapChecked,tailChecked,
+  omissionAssumption,sourceRefs}`. Kind is syntheticDeclared or
+  providerRelativeReconstructed; both checks must be true and the exact omission
+  assumption/source references present. Covered sparse time is relative to that
+  declared basis, not exchange-certified history. Scheduled closures need explicit
+  calendar evidence. First/last offsets cannot measure missing interior minutes.
+
+No per-minute calendar or precomputed target files are stored. Digest filenames
+avoid case-insensitive Windows collisions. Dated identity hashes canonical venue,
+engine, market, board, exact SECID, listing and maturity. Different decades cannot
+share a short-code identity. Paths reject traversal, aliases and reparse points.
+
+### Calendar and numerical semantics
+
+Strict preparation accounts for the complete consumed interval, including warmup
+and tails. Unknown, mixed and partial eligible coverage refuses; diagnostic
+`strict=False` exposes intervals/reasons. Closed/empty covered time creates no
+artificial candle. `coveredEmptyDuration` counts wholly empty covered base buckets,
+not missing interior source minutes. Unrepresentable calendar boundaries quarantine
+the affected base candle and leave anchored targets unavailable; anchors never move
+to the next grid point to manufacture a bar.
+
+Adjoining eligible phases of one trading date form a maximal uninterrupted block.
+Intraday buckets anchor at that block's true start. Complete nonempty buckets use
+real first/max/min/last prices and exact wide integer volume sums, checked against
+int64 before casting. Drop incomplete intraday tails but retain their base inputs
+and include eligible tails in daily bars. Finite OHLC ordering is enforced; signed
+price zero is normalized on publication and noncanonical stored negative zero
+refuses. Duplicate rows, invalid offsets and integer-volume coercion refuse.
+The 5m output exposes canonical UTC base observations wholly inside eligibility;
+the 60/120/240-minute derived bars retain the true block anchor even when it cannot
+be represented on the base grid. Bucket construction is limited to the requested
+interval, while calendar context retains the required block/date boundaries.
+
+Daily 1440 means an explicit complete exchange trading date, including prior evening
+and weekend phases, with release at the final eligible phase end even if that phase
+is empty. An incomplete definition refuses daily preparation. A complete definition
+whose release is in the future returns no daily candle, without future price reads.
+Known-at revisions release no earlier than max(phase end, completion knowledge).
+One release per target/date is preserved: a material post-release correction refuses
+affected strict use; an earlier request horizon retains the earlier stream.
+Irrelevant later amendments do not rewrite a morning release. Reconstructed
+zero-latency availability is explicitly an assumption, not historical certification.
+
+All contributing phases must be within `[warmupStart,end)`; a mid-date request
+does not fetch an implicit prefix. Release<start is warmup, start<=release<end is
+a decision, release==end is complete but not a decision. No signals/fills are
+computed. Known closures do not imply an indicator-reset policy.
+
+### Integrity, identities and publication
+
+Normal reads hold the existing exclusive nonblocking root guard and verify session
+lifetime/root identity. They stream-hash complete touched price members and required
+context members before bounded Parquet decoding and again before return. They do
+not hash/decode unrelated price files. Thus bytes hashed may cover a whole dated
+contract even for a short request; diagnostics report that cost. Full inspection
+verifies all referenced members and their schemas/relationships, without upgrading
+coverage assurance. No persistent verification cache is used.
+
+Physical generation is SHA-256 over sorted, compact, ASCII JSON of the complete
+manifest excluding its own generationId. It binds provenance and every member's
+bytes/hash; the manifest is not a member of its own inventory. Semantic slice v1
+separately hashes canonical JSON of dated facts/units, exact request, assurance,
+policy and relevant as-of calendar plus clipped/merged coverage. It then appends
+each consumed column name plus NUL followed by ordered little-endian float64/int64
+bytes, or canonical JSON for tradingDate strings. Consumed dropped tails and both
+offsets are included. Unused future rows, host paths and provenance-only labels
+are excluded. A new valid digest must still be compared explicitly with any saved
+input pin; it is not proof of equality to that pin. The new reader records its own
+source closure including reused legacy modules, without changing READER_MODULES.
+Intraday semantic dependencies retain the block anchor and next boundary used at
+the request cutoff; daily dependencies retain the complete date definition.
+
+Publication exclusively reserves an absent root and refuses even empty/lock-only
+existing destinations. It writes an owned incomplete receipt, members, then validates
+the complete candidate and atomically publishes the manifest last. Interrupted
+pre-manifest roots remain unreadable and inspectable as incomplete; a crash after
+publication leaves a complete verifiable generation. Do not retry over that root.
+This is process-interruption behavior, not a filesystem-wide power-loss guarantee.
+Existing-generation replacement and live collection belong to later work; the
+crypto managed-update journal must not be used on MOEX packs.

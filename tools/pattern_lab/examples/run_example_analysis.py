@@ -8,7 +8,7 @@ Python snapshot or a metric plugin.
 Run it from the repository root with your own verified pack:
 
     python -m tools.pattern_lab.examples.run_example_analysis \\
-        --data-root docs/_work/pattern-lab-data \\
+        --data-root data/parquet-data/market-data \\
         --study-root /tmp/pattern-lab-two-green-pair \\
         --analysis-root /tmp/pattern-lab-two-green-analysis \\
         --instrument OKX_LINK-USDT-SWAP \\

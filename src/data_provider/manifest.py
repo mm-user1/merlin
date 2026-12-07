@@ -1233,6 +1233,9 @@ def validate_manifest(raw: Any) -> dict[str, Any]:
     their absence, and an unknown schema version fails clearly.
     """
     manifest = _require_mapping(raw, "manifest")
+    if "schema" in manifest or "market" in manifest:
+        raise DataError("unsupported_market: this reader accepts only crypto schema_version=1 packs.",
+                        error_code="unsupported_market")
     version = manifest.get("schema_version")
     if isinstance(version, bool) or not isinstance(version, int):
         raise DataError("manifest.schema_version: expected an integer.")

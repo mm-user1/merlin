@@ -1,5 +1,26 @@
 # Tests
 
+## MOEX data foundation and crypto admission
+
+The separate offline MOEX provider is covered by `tests/pattern_lab/test_moex_data.py`,
+`test_moex_calendar.py`, `test_moex_publication.py` and `test_moex_consumer_admission.py`.
+Run all four through `tools/run_tests.py --keep-temp --` with external temporary
+storage. The gate covers exact integer contract volume, as-of calendar release,
+sparse/unknown coverage, scoped identities, manifest-last interruption, locks,
+path refusal and real unsupported-consumer admission. R02 retained samples and
+actual local consolidation have separate task evidence; maintained tests use only
+synthetic fixtures. No network, accounts, browser or MOEX production history.
+
+For shared admission changes also run the provider/manifest/lock/collector/source-
+attribution/auxiliary modules; core data-input/workers, Strategy Lab Parquet/filter
+and server data-input routes; then `test_pattern_lab_cli.py` with the one documented
+`TestImportIsolation::test_pyarrow_is_referenced_only_by_pattern_lab_sources`
+deselection. Its obsolete whole-tree textual scan is separate from the provider AST
+restriction, which remains active in `test_moex_consumer_admission.py` using the
+same scanner. Real link privilege failures/skips must remain explicit; unprivileged
+Windows junction coverage does not claim file-symlink capability. No elevation or
+security-setting change is part of this gate.
+
 ## Offline Strategy Screen report
 
 `test_strategy_screen_report.py`, `test_strategy_screen_report_payload.py` and
