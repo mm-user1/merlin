@@ -177,6 +177,12 @@ covered evidence must agree. Wrong/future attribution refuses strict reading wit
 straddlers with resolved coverage are quarantined without alone failing the read.
 Mixed/partial/unknown source evidence gives `coverage_unavailable`. No target may drop
 an invalid constituent and present its clean neighbour as a complete candle.
+Ambiguous ownership does not erase independent unresolved source coverage: both
+reasons appear once in sorted diagnostic exclusions, with coverage taking strict
+priority. The interval retains its existing `ambiguous` state/reason; no public
+diagnostic field is added. Current rows and historical candidates use the same
+coverage rule, including candidates without observations. Unambiguously closed
+time does not require price coverage.
 Covered-empty measurement merges qualifying spans by dated-block ownership before
 counting UTC-grid bins; reason splits do not lose time. Any raw observation, even a
 quarantined or zero-volume one, prevents its bin from counting as empty.
@@ -196,6 +202,11 @@ An initial fragment is not a certified derived anchor. A run's true anchor requi
 the declared full-scope start or an immediately preceding ineligible component with
 calendar sources. Otherwise 5m inputs can remain usable, but derived requests report
 `anchorUnestablished` and emit no target or guessed tail duration from that run.
+For established UTC-grid-aligned 5m runs, `droppedTailDuration` also counts the
+actual trailing incomplete bucket, intersected with `[warmupStart,end)` once.
+Clipping a complete bucket at the request end does not create a session tail.
+Adjoining eligible labels share one run; unestablished fragments and non-grid
+5m openings do not gain guessed tails. Candle and base populations are unchanged.
 
 Daily 1440 means an explicit complete exchange trading date, including prior evening
 and weekend phases, with release at the final eligible phase end even if that phase
@@ -217,6 +228,14 @@ Trailing ineligible components do not delay the final eligible close. A fully cl
 date produces no candle or pending-release flag. Final empty eligible phases still
 control daily release. A superseding partial definition preserves an earlier diagnostic
 candle and causes strict conflict when it contradicts that release.
+Final daily completeness and pending-release checks apply only to dates whose
+final known `dateScope` intersects `[warmupStart,end)`; null-scope fragments use
+their declared components instead. An intersecting partial scope applies even
+without an intersecting component or row. A former date transferred outside the
+request before emission cannot block the receiving date's candle. Historical
+relevance remains separate: prior snapshots still govern actual releases, conflicts
+and identity. Daily dependency projection includes relevant declared scope facts,
+including empty-row partial scopes, while excluding unknown future notices.
 After physical/schema/lifetime validation, strict semantic error priority is
 `calendarRevisionConflict`, `calendar_incomplete` (without a prior daily release),
 `coverage_unavailable`, then `calendar_reference_unavailable`. Missing price prefixes,

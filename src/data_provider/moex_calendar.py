@@ -143,6 +143,12 @@ def snapshot(context, cutoff):
             if (rs := known_revisions(d, cutoff))}
 
 
+def date_applies(revision, start, end):
+    """Daily readiness uses the declared extent, falling back only for fragments."""
+    spans = [revision["dateScope"]] if revision["dateScope"] is not None else revision["components"]
+    return any(p["start"] < end and start < p["end"] for p in spans)
+
+
 def segments(state, coverage, start, end):
     """Sweep declared ownership and coverage once, retaining reason boundaries."""
     events = {}
@@ -181,7 +187,17 @@ def segments(state, coverage, start, end):
                            tradingDate=owner["day"] if owner else None,
                            blockStart=owner["reference"] if owner else None,
                            eligible=bool(owner and owner["eligible"])))
+        if kind == "ambiguous":
+            # Private evidence: ownership must not erase required source coverage.
+            # The public interval keeps its existing ambiguous state/reason;
+            # independent problems are exposed through the exclusion list.
+            result[-1]["_coverageState"] = ((c["state"] if c else "unknown")
+                if any(p["eligible"] for p in active.values()) else "covered")
     return result
+
+
+def unresolved_coverage(part):
+    return part.get("_coverageState", part["state"]) in ("unknown", "partialTail", "mixedUnresolved")
 
 
 def intersecting(spans, starts, a, b):
@@ -202,7 +218,7 @@ def classify(rows, state, evidence):
         parts = list(intersecting(evidence, starts, row.timestamp, row.end))
         reference = next((r for r in by_day.get(row.tradingDate, [])
                           if r["start"] == row.blockStart and r["start"] < row.end and row.timestamp < r["end"]), None)
-        if any(p["state"] in ("unknown", "partialTail", "mixedUnresolved") for p in parts):
+        if any(unresolved_coverage(p) for p in parts):
             status = "coverage_unavailable"
         elif any(p["state"] == "ambiguous" for p in parts) or reference is None:
             status = "calendar_reference_unavailable"
@@ -280,7 +296,9 @@ def evaluate(rows, context, *, start, end, warmupStart, timeframeMinutes, strict
     require(type(strict) is bool, "strict must be boolean")
     days = context["calendar"]["dates"]
     relevant = {d["tradingDate"] for d in days if any(
-        p["start"] < end and warmupStart < p["end"] for r in known_revisions(d,end) for p in r["components"])}
+        date_applies(r,warmupStart,end) if timeframe == 1440 else
+        any(p["start"] < end and warmupStart < p["end"] for p in r["components"])
+        for r in known_revisions(d,end))}
     relevant.update(rows["tradingDate"].tolist())
     clocks = sorted({0, *(r["knownAt"] or 0 for d in days for r in known_revisions(d,end))})
     emitted, released, history, exclusions, errors = [], [], [], set(), set()
@@ -305,9 +323,10 @@ def evaluate(rows, context, *, start, end, warmupStart, timeframeMinutes, strict
             reasons, indices = set(), []
             for x,y,reference in spans:
                 for p in intersecting(evidence,evidence_starts,x,y):
-                    if p["state"] in ("unknown","partialTail","mixedUnresolved"):
+                    if unresolved_coverage(p):
                         reasons.add("coverage_unavailable")
-                    elif p["state"] != "covered" or p["tradingDate"] != day or p["blockStart"] != reference:
+                    if p["state"] == "ambiguous" or (not unresolved_coverage(p) and (
+                            p["state"] != "covered" or p["tradingDate"] != day or p["blockStart"] != reference)):
                         reasons.add("calendar_reference_unavailable")
                 for j in range(int(np.searchsorted(stamps,x)),int(np.searchsorted(stamps,y))):
                     indices.append(j)
@@ -357,25 +376,27 @@ def evaluate(rows, context, *, start, end, warmupStart, timeframeMinutes, strict
         if i == len(clocks)-1:
             exclusions.update(local_exclusions)
     for p in final_evidence:
-        if p["state"] in ("unknown","partialTail","mixedUnresolved"):
+        if unresolved_coverage(p):
             errors.add("coverage_unavailable")
-        elif p["state"] == "ambiguous":
+        if p["state"] == "ambiguous":
             errors.add("calendar_reference_unavailable")
     errors.update(s for s in final_status if s in ("coverage_unavailable","calendar_reference_unavailable"))
     dropped = 0
     for day in sorted(relevant):
         revision = final_state.get(day)
         if timeframe == 1440:
-            if revision is None or not revision["complete"]:
+            if revision is None or not date_applies(revision,warmupStart,end):
+                continue
+            if not revision["complete"]:
                 if not any(c[0] == day for c in released):
                     errors.add("calendar_incomplete")
             elif (parts := runs(revision)) and not any(c[0] == day for c in released):
                 if parts[-1]["end"] > end:
                     exclusions.add("notYetReleased")
-        elif revision and timeframe != 5:
+        elif revision:
             step = timeframe*60_000
             dropped += sum(max(0,min(r["end"],end)-max(r["start"]+(r["end"]-r["start"])//step*step,warmupStart))
-                           for r in runs(revision) if r["established"])
+                           for r in runs(revision) if r["established"] and (timeframe != 5 or r["start"] % STEP == 0))
     # Merge by ownership/coverage, ignoring reason labels only for this counter.
     covered = []
     for p in final_evidence:
@@ -393,7 +414,7 @@ def evaluate(rows, context, *, start, end, warmupStart, timeframeMinutes, strict
         present = int(np.searchsorted(stamps,hi)-np.searchsorted(stamps,lo)) if hi > lo else 0
         empty += max(0,count-present)*STEP
     exclusions.update(errors)
-    diagnostics = dict(intervals=final_evidence,exclusions=sorted(exclusions),
+    diagnostics = dict(intervals=[{k:v for k,v in p.items() if k != "_coverageState"} for p in final_evidence],exclusions=sorted(exclusions),
         eligibleDuration=sum(p["end"]-p["start"] for p in final_evidence if p["eligible"]),
         unresolvedDuration=sum(p["end"]-p["start"] for p in final_evidence if p["state"] not in ("closed","covered")),
         coveredEmptyDuration=empty,droppedTailDuration=dropped,completeNonemptyTargetCount=len(emitted),

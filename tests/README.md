@@ -12,6 +12,14 @@ is explicit. The weekend card and full-date identity fixture carry matching life
 evidence. Fresh-process import tests simulate an absent Arrow wheel without an install;
 with Arrow present only parquet decoding, not all top-level imports, is deferred.
 
+`test_moex_calendar_followup.py` adds maintained hand-derived daily transfer/final-
+scope checks, empty scope-only identity/warmup/future-cutoff controls, independent
+coverage/ownership reasons (including no-row candidates), historical conflict and
+aligned 5m tail accounting with clipping and anchor controls. Include this module
+with the four MOEX modules below. For an evaluator-only correction, additionally
+run `test_data_provider.py` and `test_execution_source_attribution.py`; broader
+consumer/CLI and migration campaigns are not implied by that narrow scope.
+
 The separate offline MOEX provider is covered by `tests/pattern_lab/test_moex_data.py`,
 `test_moex_calendar.py`, `test_moex_publication.py` and `test_moex_consumer_admission.py`.
 Run all four through `tools/run_tests.py --keep-temp --` with external temporary
