@@ -48,7 +48,7 @@ def test_invalid_prices_and_units(tmp_path,change):
 
 
 def test_scoped_identity_tails_coverage_and_future(tmp_path):
-    item=source(count=60,spans=[phase(T,T+5*H)])
+    item=source(count=60,spans=[phase(T,T+5*H)],scope=(T,T+5*H))
     root,ident=published(tmp_path/'pack',item)
     a=data.load_slice(root,ident,start=T,end=T+90*60000,timeframeMinutes=60)
     changed=deepcopy(item);changed['rows'].loc[59,'high']+=1
@@ -132,5 +132,67 @@ def test_coverage_reason_and_full_date_are_semantic(tmp_path):
     assert data.load_slice(r2,i2,start=T,end=T+H,timeframeMinutes=1440).inputIdentity!=old.inputIdentity
     changed=deepcopy(item)
     changed['context']['calendar']['dates'][0]['revisions'][0]['components'][0]['end']+=H
+    changed['context']['calendar']['dates'][0]['revisions'][0]['dateScope']['end']+=H
     r3,i3=published(tmp_path/'daily',changed)
     assert data.load_slice(r3,i3,start=T,end=T+H,timeframeMinutes=1440).inputIdentity!=old.inputIdentity
+
+
+def _dated(item,listing,maturity):
+    item['card'].update(listing=listing,maturity=maturity)
+    item['card']['dateEvidence']=[dict(kind=k,value=v,precision='date',source='scenario') for k,v in [('listing',listing),('maturity',maturity)]]
+
+
+@pytest.mark.parametrize('listing,maturity',[('2039-01-01','2040-03-19'),('2010-01-01','2011-03-19')])
+def test_lifetime_at_publication_inspection_and_bounded_read(tmp_path,listing,maturity):
+    item=source(count=1);_dated(item,listing,maturity)
+    with pytest.raises(DataError,match='contract lifetime'):published(tmp_path/'publication',item)
+    root,old_id=published(tmp_path/'resealed',source(count=1))
+    doc=json.loads((root/'manifest.json').read_bytes());entry=doc['instruments'][0]
+    entry['card']=item['card'];ident=meta.dated_id(entry['card']);entry['instrumentId']=ident
+    for key in ('prices','context'):
+        old=entry[key];new=old.replace(old_id,ident)
+        (root/old).rename(root/new);entry[key]=new;doc['members'][new]=doc['members'].pop(old)
+    doc['generationId']=meta.digest({k:v for k,v in doc.items() if k!='generationId'})
+    (root/'manifest.json').write_bytes(meta.canonical(doc))
+    assert data.inspect_pack(root)['manifest']['generationId']==doc['generationId']
+    with pytest.raises(DataError,match='contract lifetime'):data.inspect_pack(root,verify=True)
+    for strict in (True,False):
+        with pytest.raises(DataError,match='contract lifetime'):data.load_slice(root,ident,start=T,end=T+H,strict=strict)
+
+
+def test_inclusive_trading_date_bounds_admit_prior_evening(tmp_path):
+    item=source(stamp=[T-H,T],spans=[phase(T-H,T+H)],scope=(T-H,T+H))
+    _dated(item,'2020-01-01','2020-01-01')
+    root,ident=published(tmp_path/'pack',item)
+    assert data.inspect_pack(root,verify=True)['verified']
+    result=data.load_slice(root,ident,start=T-H,end=T+H,timeframeMinutes=1440)
+    assert result.bars.volumeContracts.tolist()==[3] and result.bars.availableAt.tolist()==[T+H]
+    for key in ('listing','maturity'):
+        broken=deepcopy(item)
+        next(x for x in broken['card']['dateEvidence'] if x['kind']==key)['value']='2020-01-02'
+        with pytest.raises(DataError,match='matching date evidence'):published(tmp_path/key,broken)
+
+
+def test_returned_nested_metadata_has_no_session_alias(tmp_path):
+    root,ident=published(tmp_path/'pack')
+    with data.read_session(root) as session:
+        first=session.load_slice(ident,start=T,end=T+H)
+        expected=deepcopy(first.card)
+        first.card['units']['price']='corrupted'
+        first.card['dateEvidence'][0]['value']='1900-01-01'
+        first.card['financial']['references'].append('caller')
+        second=session.load_slice(ident,start=T,end=T+H)
+    fresh=data.load_slice(root,ident,start=T,end=T+H)
+    assert second.card==fresh.card==expected
+    assert first.inputIdentity==second.inputIdentity==fresh.inputIdentity
+    assert first.generationId==second.generationId==fresh.generationId
+
+
+def test_v1_is_explicitly_refused_before_decode(tmp_path,monkeypatch):
+    root,ident=published(tmp_path/'pack')
+    doc=json.loads((root/'manifest.json').read_bytes());doc['schema']='merlin.moex-market-pack.v1'
+    (root/'manifest.json').write_bytes(meta.canonical(doc))
+    monkeypatch.setattr(data,'read_prices',lambda *a,**k:pytest.fail('old format decoded'))
+    for operation in (lambda:data.inspect_pack(root),lambda:data.load_slice(root,ident,start=T,end=T+H)):
+        with pytest.raises(DataError) as error:operation()
+        assert error.value.error_code=='unsupported_format'

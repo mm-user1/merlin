@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
 from pathlib import Path
@@ -20,7 +21,7 @@ COLUMNS = ("timestamp", "end", "open", "high", "low", "close", "volumeContracts"
 INTS = ("timestamp", "end", "volumeContracts", "firstObservedMinuteOffset", "lastObservedMinuteOffset", "blockStart")
 PRICES = ("open", "high", "low", "close")
 TARGETS = ("timestamp", "end", "availableAt", "tradingDate", *PRICES, "volumeContracts")
-POLICY = "moex.calendar-one-release.v1"
+POLICY = "moex.calendar-one-release.v2"
 
 
 def arrow_schema():
@@ -54,9 +55,10 @@ def canonical_rows(rows, *, publish=False):
     return frame
 
 
-def validate_references(frame, context):
+def validate_references(frame, context, card):
     dates = {d["tradingDate"]: d for d in context["calendar"]["dates"]}
     for trading_date, group in frame.groupby("tradingDate", sort=False):
+        meta.require(card["listing"] <= trading_date <= card["maturity"], "price outside dated contract lifetime")
         meta.require(trading_date in dates, "unknown price trading date")
         # Effective historical rows may be quarantined by later known-at corrections.
         spans = [s for r in dates[trading_date]["revisions"] for s in calendar.blocks(r)]
@@ -130,32 +132,20 @@ class _Session:
         context_path = meta.verify_member(self.root, self.manifest, entry["context"])
         context = calendar.validate_context(meta.read_json(context_path))
         price_path = meta.verify_member(self.root, self.manifest, entry["prices"])
-        consumed = validate_references(read_prices(price_path, start=warmup, end=end), context)
+        consumed = validate_references(read_prices(price_path, start=warmup, end=end), context, entry["card"])
         # Only wholly eligible base buckets are usable; mixed boundary bins remain in
         # consumed identity and diagnostics, never become clean execution observations.
-        phases = calendar.effective(context, warmup, end)
-        mask = np.zeros(len(consumed), dtype=bool)
-        for p in phases:
-            if p["eligible"]:
-                mask |= ((consumed["timestamp"] >= p["start"]) & (consumed["end"] <= p["end"])).to_numpy()
-        # Adjoining continuous phase labels are one eligible interval.
-        for day in context["calendar"]["dates"]:
-            revisions = calendar.known_revisions(day, end)
-            if revisions:
-                for a,b in calendar.blocks(revisions[-1]):
-                    mask |= ((consumed["timestamp"] >= a) & (consumed["end"] <= b) & (consumed["tradingDate"] == day["tradingDate"])).to_numpy()
+        target, diagnostics, usable, dependencies = calendar.evaluate(consumed, context, start=start, end=end, warmupStart=warmup,
+                                                                     timeframeMinutes=timeframeMinutes, strict=strict)
+        mask = np.array(usable, dtype=bool)
         base = consumed.loc[mask].reset_index(drop=True)
-        # Aggregate each release using its then-known spans. The final effective
-        # base quarantine must not rewrite a previously released diagnostic value.
-        target, diagnostics = calendar.aggregate(consumed, context, start=start, end=end, warmupStart=warmup,
-                                                  timeframeMinutes=timeframeMinutes, strict=strict)
         diagnostics["quarantinedBaseCount"] = int((~mask).sum())
         diagnostics["touchedBytesHashed"] = 2 * sum(self.manifest["members"][entry[k]]["bytes"] for k in ("prices", "context"))
         assurance = context["assurance"]
-        semantics = dict(version="moex.slice.v1", policy=POLICY, instrumentId=instrumentId,
+        semantics = dict(version="moex.slice.v2", policy=POLICY, instrumentId=instrumentId,
                          identity={k: entry["card"][k] for k in ("venue", "engine", "market", "board", "secId", "listing", "maturity", "family", "units")},
                          start=start, end=end, warmupStart=warmup, timeframeMinutes=timeframeMinutes,
-                         calendarMode=context["calendar"]["mode"], calendar=calendar.semantic_calendar(context, warmup, end, timeframeMinutes),
+                         calendarMode=context["calendar"]["mode"], calendar=dependencies,
                          coverage=calendar.clipped(context["coverage"], warmup, end, ("state", "reason")),
                          assurance={k: assurance[k] for k in ("kind", "provider", "overlapChecked", "tailChecked", "omissionAssumption")})
         digest = hashlib.sha256(meta.canonical(semantics))
@@ -170,7 +160,7 @@ class _Session:
         for name in TARGETS:
             if name != "tradingDate":
                 bars[name] = bars[name].astype("float64" if name in PRICES else "int64")
-        return MoexSlice(instrumentId, entry["card"], base, bars,
+        return MoexSlice(instrumentId, deepcopy(entry["card"]), base, bars,
                          (bars["availableAt"] < start).to_numpy(),
                          ((bars["availableAt"] >= start) & (bars["availableAt"] < end)).to_numpy(),
                          diagnostics, digest.hexdigest(), self.manifest["generationId"], implementation())
@@ -196,7 +186,7 @@ def verify_contents(root, manifest):
     result = []
     for entry in manifest["instruments"]:
         context = calendar.validate_context(meta.read_json(meta.verify_member(root, manifest, entry["context"])))
-        frame = validate_references(read_prices(meta.verify_member(root, manifest, entry["prices"])), context)
+        frame = validate_references(read_prices(meta.verify_member(root, manifest, entry["prices"])), context, entry["card"])
         for key in ("prices", "context"):
             meta.verify_member(root, manifest, entry[key])
         result.append(dict(instrumentId=entry["instrumentId"], rows=len(frame),
@@ -206,7 +196,7 @@ def verify_contents(root, manifest):
 
 def inspect_pack(root, *, verify=False):
     with read_session(root) as session:
-        result = dict(manifest=session.manifest, verified=False)
+        result = dict(manifest=deepcopy(session.manifest), verified=False)
         if verify:
             result["instruments"] = verify_contents(session.root, session.manifest)
             result["verified"] = True

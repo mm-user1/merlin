@@ -14,7 +14,7 @@ def phase(start=T, end=T+4*H, eligible=True, reason="continuous"):
     return dict(start=start, end=end, eligible=eligible, reason=reason)
 
 
-def source(*, family="Si", secId="SiH0", spans=None, stamp=None, count=48):
+def source(*, family="Si", secId="SiH0", spans=None, stamp=None, count=48, scope=(T,T+4*H), complete=True):
     spans = spans or [phase()]
     anchors = {}
     previous_end, anchor = None, None
@@ -35,7 +35,8 @@ def source(*, family="Si", secId="SiH0", spans=None, stamp=None, count=48):
                               tradingDate="2020-01-01",blockStart=next((anchors[p["start"]] for p in spans if p["eligible"] and p["start"] < t+STEP <= p["end"]), spans[0]["start"]))
                          for i,t in enumerate(stamps)], columns=("timestamp","end","open","high","low","close","volumeContracts","firstObservedMinuteOffset","lastObservedMinuteOffset","tradingDate","blockStart"))
     context = dict(calendar=dict(mode="reconstructedZeroLatency", dates=[dict(tradingDate="2020-01-01",revisions=[
-        dict(revisionId="r0",supersedes=None,knownAt=None,complete=True,components=spans,sourceRefs=["synthetic"])])]),
+        dict(revisionId="r0",supersedes=None,knownAt=None,complete=complete,components=spans,sourceRefs=["synthetic"],
+             dateScope=None if scope is None else dict(start=scope[0],end=scope[1],sourceRefs=["explicit synthetic date scenario"]))])]),
         coverage=[dict(start=spans[0]["start"],end=spans[-1]["end"],state="covered",reason="declared")],
         assurance=dict(kind="syntheticDeclared",provider="fixture",requestStart=spans[0]["start"],requestEnd=spans[-1]["end"],
                        overlapChecked=True,tailChecked=True,omissionAssumption="All synthetic eligible observations are declared.",sourceRefs=["synthetic"]))
@@ -52,5 +53,6 @@ def revisions(item, definitions):
     result = deepcopy(item)
     result["context"]["calendar"]["mode"] = "evidencedAnnouncements"
     result["context"]["calendar"]["dates"][0]["revisions"] = [dict(revisionId=f"r{i}",supersedes=f"r{i-1}" if i else None,
-        knownAt=clock, complete=complete, components=spans, sourceRefs=["notice"]) for i,(clock,complete,spans) in enumerate(definitions)]
+        knownAt=clock, complete=complete, components=spans, sourceRefs=["notice"],
+        dateScope=deepcopy(item['context']['calendar']['dates'][0]['revisions'][0]['dateScope'])) for i,(clock,complete,spans) in enumerate(definitions)]
     return result

@@ -289,6 +289,8 @@ python -m pip check
 
 Importing `tools.pattern_lab` and its modules works without PyArrow; every data
 command then fails with an actionable dependency message and a nonzero status.
+Parquet decoding is deferred. When Arrow is installed, pandas may import its top-level
+module; the guarantee is optional-wheel support, not absence of all Arrow imports.
 
 ## Pack layout
 
@@ -358,6 +360,12 @@ remain exclusive; coordinate applications and writers before maintenance.
 
 The shared provider's separate MOEX API supports dated 5m inputs and calendar-aware
 1h/2h/4h/1D preparation; see [its schema/API](../../src/data_provider/README.md#moex-data-foundation).
+It accepts MOEX v2 with explicit revision-local date scopes and v2 semantic pins;
+historical v1 development packs are refused, not silently upgraded. Partial fragments
+retain admissible 5m observations but cannot claim full daily completion or an unknown
+session anchor. Current base and historical diagnostic releases use distinct cutoffs
+with the same classification rules; selected trading-date bounds do not certify
+intraday expiry or execution. Crypto's ordinary unknown metadata keys remain preserved.
 Current Pattern Lab studies/accounts still refuse that market. No MOEX collector,
 execution, study integration or populated production root is implied.
 

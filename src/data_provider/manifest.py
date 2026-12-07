@@ -1233,7 +1233,8 @@ def validate_manifest(raw: Any) -> dict[str, Any]:
     their absence, and an unknown schema version fails clearly.
     """
     manifest = _require_mapping(raw, "manifest")
-    if "schema" in manifest or "market" in manifest:
+    if manifest.get("market") == "moexFutures" or (
+            isinstance(manifest.get("schema"), str) and manifest["schema"].startswith("merlin.moex-market-pack.")):
         raise DataError("unsupported_market: this reader accepts only crypto schema_version=1 packs.",
                         error_code="unsupported_market")
     version = manifest.get("schema_version")

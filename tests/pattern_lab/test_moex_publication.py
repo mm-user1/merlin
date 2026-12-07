@@ -82,3 +82,15 @@ def test_metadata_duplicate_keys_and_unsafe_members(tmp_path):
     from data_provider.moex_manifest import safe_path
     for member in ('../outside','C:/outside','prices/../outside','prices\\outside'):
         with pytest.raises(DataError):safe_path(root,member)
+
+
+def test_actual_non_ascii_serialized_manifest_limit(tmp_path):
+    from data_provider import moex_manifest as meta
+    provenance=['中'*3100]*920
+    assert len(provenance)<1024 and all(len(r)<4096 for r in provenance)
+    assert len(meta.canonical(provenance))>meta.MAX_JSON
+    root=tmp_path/'oversized'
+    with pytest.raises(DataError,match='manifest size limit'):
+        publish_pack(root,[source(count=1)],provenance=provenance)
+    assert (root/'.moex-incomplete.json').exists() and not (root/'manifest.json').exists()
+    with pytest.raises(PendingError):data.inspect_pack(root)

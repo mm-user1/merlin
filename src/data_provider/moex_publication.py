@@ -36,7 +36,7 @@ def publish_pack(root, instruments, *, provenance, _failpoint=None):
             meta.require(ident not in ids and len(ids) < 1024, "duplicate/oversized roster")
             ids.add(ident)
             context = validate_context(source["context"])
-            frame = validate_references(canonical_rows(source["rows"], publish=True), context)
+            frame = validate_references(canonical_rows(source["rows"], publish=True), context, source["card"])
             entry = dict(instrumentId=ident, card=source["card"], prices=f"prices/{ident}.parquet", context=f"context/{ident}.json")
             for key in ("prices", "context"):
                 path = meta.safe_path(owned, entry[key])
@@ -52,9 +52,11 @@ def publish_pack(root, instruments, *, provenance, _failpoint=None):
                         provenance=provenance, instruments=sorted(entries, key=lambda e: e["instrumentId"]), members=members)
         document["generationId"] = meta.digest(document)
         meta.validate_manifest(document)
+        serialized = meta.canonical(document)
+        meta.require(len(serialized) <= meta.MAX_JSON, "manifest size limit")
         verify_contents(owned, document)
         checkpoint("beforeManifest")
         pending.unlink()
-        write_text_atomic(owned / "manifest.json", meta.canonical(document).decode())
+        write_text_atomic(owned / "manifest.json", serialized.decode("ascii"))
         checkpoint("afterManifest")
         return document

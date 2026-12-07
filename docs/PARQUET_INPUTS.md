@@ -333,9 +333,14 @@ is introduced. Replay-only historical auxiliary generations live under `_replay/
 Use Locate Pack/root overrides with original pins; never substitute a newer
 auxiliary snapshot for an older content ID. No saved Queue, Preset or run is rewritten.
 
-The separate `merlin.moex-market-pack.v1` provider format is research input only.
+The separate `merlin.moex-market-pack.v2` provider format is research input only;
+it requires explicit revision-local full-date scope and uses v2 semantic pins. Its
+reader refuses the unaccepted v1 development format rather than inventing scope.
 Merlin and Strategy Lab execution/preparation continue to reject it with
 `unsupported_market`; price readability does not imply supported MOEX accounts.
+Reserved MOEX signatures are rejected individually, while ordinary crypto extension
+metadata retains its historical behavior. Dated lifetime checks use selected inclusive
+trading dates, not a certified intraday execution/expiry clock.
 No live MOEX collector or production history is supplied by this foundation.
 
 The [shared provider](../src/data_provider/README.md) and

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from .moex_manifest import STEP, MAX_ROWS, closed, integer, require, sequence, text
+from .moex_manifest import STEP, MAX_ROWS, MAX_STAMP, closed, integer, require, sequence, text
 
 
 def interval(item):
@@ -35,7 +35,7 @@ def validate_context(context):
             require(len(revisions) == 1 and revisions[0]["knownAt"] is None, "reconstruction has no invented clock")
         previous, clock, ids = None, -1, set()
         for revision in revisions:
-            closed(revision, "revisionId supersedes knownAt complete components sourceRefs", "revision")
+            closed(revision, "revisionId supersedes knownAt complete components sourceRefs dateScope", "revision")
             text(revision["revisionId"], "revision ID")
             require(revision["revisionId"] not in ids and revision["supersedes"] == previous, "ambiguous supersession chain")
             ids.add(revision["revisionId"])
@@ -55,6 +55,19 @@ def validate_context(context):
                 require(type(component["eligible"]) is bool, "eligibility")
                 text(component["reason"], "phase/reason")
             ordered(components)
+            scope = revision["dateScope"]
+            require(not revision["complete"] or scope is not None, "complete date requires dateScope")
+            if scope is not None:
+                closed(scope, "start end sourceRefs", "dateScope")
+                interval(scope)
+                refs = sequence(scope["sourceRefs"], "scope sources", 64)
+                require(bool(refs), "dateScope sources required")
+                for ref in refs:
+                    text(ref, "scope source")
+                require(all(scope["start"] <= p["start"] < p["end"] <= scope["end"] for p in components), "component outside dateScope")
+                if revision["complete"]:
+                    require(components[0]["start"] == scope["start"] and components[-1]["end"] == scope["end"] and
+                            all(a["end"] == b["start"] for a,b in zip(components,components[1:])), "complete date must partition dateScope")
     cov = sequence(context["coverage"], "coverage")
     for span in cov:
         closed(span, "start end state reason", "coverage span")
@@ -74,8 +87,6 @@ def validate_context(context):
     for ref in refs:
         text(ref, "source reference")
     require(all(assurance["requestStart"] <= s["start"] < s["end"] <= assurance["requestEnd"] for s in cov), "coverage outside assurance bounds")
-    final_components = sorted((p for d in cal["dates"] for p in d["revisions"][-1]["components"]), key=lambda p: p["start"])
-    ordered(final_components)
     return context
 
 
@@ -110,157 +121,297 @@ def clipped(spans, start, end, keys):
     return result
 
 
-def effective(context, start, end):
-    phases = []
-    for day in context["calendar"]["dates"]:
-        revisions = known_revisions(day, end)
-        if revisions:
-            phases.extend(dict(p, tradingDate=day["tradingDate"]) for p in revisions[-1]["components"])
-    phases.sort(key=lambda p: p["start"])
-    ordered(phases)
-    return clipped(phases, start, end, ("eligible", "reason", "tradingDate"))
-
-
-def assess(context, start, end):
-    """Sweep interval evidence; never infer coverage from observed price rows."""
-    phases = effective(context, start, end)
-    coverage = clipped(context["coverage"], start, end, ("state", "reason"))
-    points = sorted({start, end, *(p[k] for p in phases + coverage for k in ("start", "end"))})
-    result, pi, ci = [], 0, 0
-    for a, b in zip(points, points[1:]):
-        while pi < len(phases) and phases[pi]["end"] <= a:
-            pi += 1
-        while ci < len(coverage) and coverage[ci]["end"] <= a:
-            ci += 1
-        p = phases[pi] if pi < len(phases) and phases[pi]["start"] <= a else None
-        c = coverage[ci] if ci < len(coverage) and coverage[ci]["start"] <= a else None
-        if p is None:
-            state, reason = "unknown", "calendarUnmentioned"
-        elif not p["eligible"]:
-            state, reason = "closed", p["reason"]
-        else:
-            state, reason = (c["state"], c["reason"]) if c else ("unknown", "coverageUnmentioned")
-        result.append(dict(start=a, end=b, state=state, reason=reason))
-    return result
-
-
-def semantic_calendar(context, start, end, timeframe):
-    """Only as-of definitions used for this interval; provenance/unused revisions stay physical."""
+def runs(revision):
+    """Eligible fragment references and independently established derived anchors."""
     result = []
-    for day in context["calendar"]["dates"]:
-        previous = None
-        for revision in known_revisions(day, end):
-            if not any(p["start"] < end and start < p["end"] for p in revision["components"]):
-                continue
-            if timeframe == 1440:
-                fact = dict(complete=revision["complete"], components=revision["components"])
+    previous = None
+    scope = revision["dateScope"]
+    for p in revision["components"]:
+        if p["eligible"]:
+            if result and result[-1]["end"] == p["start"]:
+                result[-1]["end"] = p["end"]
             else:
-                step = timeframe * 60_000
-                fact = dict(components=clipped(revision["components"], start, end, ("eligible", "reason")),
-                            boundaries=[dict(anchor=a, nextBoundary=min(b, a + ((min(end, b)-a+step-1)//step)*step))
-                                        for a, b in blocks(revision) if a < end and start < b])
-            if fact != previous:
-                result.append(dict(tradingDate=day["tradingDate"], knownAt=revision["knownAt"], definition=fact))
-                previous = fact
-    return sorted(result, key=lambda x: (x["tradingDate"], x["knownAt"] or 0))
-
-
-def _buckets(revision, timeframe, start, end):
-    spans = blocks(revision)
-    if timeframe == 1440:
-        return [(spans[0][0], spans[-1][1], spans)] if spans and revision["complete"] else []
-    step = timeframe * 60_000
-    result = []
-    for a, b in spans:
-        # 5m exposes canonical observations, not a session-anchored derived bar.
-        anchor = ((a + STEP - 1) // STEP) * STEP if timeframe == 5 else a
-        first = anchor + max(0, (start-anchor)//step) * step
-        stop = min(b-step+1, end)
-        require(max(0, (stop-first+step-1)//step) <= MAX_ROWS, "too many target buckets")
-        result.extend((t, t + step, [[t, t + step]]) for t in range(first, stop, step))
+                established = (scope is not None and p["start"] == scope["start"]) or (
+                    previous is not None and not previous["eligible"] and previous["end"] == p["start"] and bool(revision["sourceRefs"]))
+                result.append(dict(start=p["start"], end=p["end"], established=established))
+        previous = p
     return result
 
 
-def aggregate(rows, context, *, start, end, warmupStart, timeframeMinutes, strict=True):
-    """Rows are validated bounded observations. Return candles, diagnostics and release masks."""
-    import numpy as np
-    import pandas as pd
-    timeframe = timeframeMinutes
-    require(type(timeframe) is int and timeframe in (5, 60, 120, 240, 1440), "unsupported MOEX timeframe")
-    for value in (start, end, warmupStart):
-        integer(value, "request timestamp")
-        require(value % STEP == 0, "request must use 5m boundaries")
-    require(warmupStart <= start < end and (end - warmupStart) // STEP <= MAX_ROWS, "invalid/unbounded request")
-    evidence = assess(context, warmupStart, end)
-    bad = [p for p in evidence if p["state"] not in ("closed", "covered")]
-    if strict:
-        require(not bad, f"unresolved required coverage: {bad[:4]}", "coverage_unavailable")
-    diagnostics = dict(intervals=evidence, exclusions=[], eligibleDuration=sum(p["end"]-p["start"] for p in effective(context, warmupStart, end) if p["eligible"]),
-                       unresolvedDuration=sum(p["end"]-p["start"] for p in bad), coveredEmptyDuration=0, droppedTailDuration=0)
-    for p in evidence:
-        if p["state"] == "covered":
-            lo = ((p["start"] + STEP - 1) // STEP) * STEP
-            hi = (p["end"] // STEP) * STEP
-            count = max(0, (hi - lo) // STEP)
-            present = int(((rows["timestamp"] >= lo) & (rows["timestamp"] < hi)).sum())
-            diagnostics["coveredEmptyDuration"] += max(0, count - present) * STEP
-    emitted = []
-    for day in context["calendar"]["dates"]:
-        revisions = known_revisions(day, end)
-        relevant = [r for r in revisions if any(p["start"] < end and warmupStart < p["end"] for p in r["components"])]
-        if not relevant:
-            continue
-        if timeframe == 1440:
-            require(relevant[-1]["complete"] or not strict, "incomplete trading date definition", "calendar_incomplete")
+def snapshot(context, cutoff):
+    return {d["tradingDate"]: rs[-1] for d in context["calendar"]["dates"]
+            if (rs := known_revisions(d, cutoff))}
+
+
+def segments(state, coverage, start, end):
+    """Sweep declared ownership and coverage once, retaining reason boundaries."""
+    events = {}
+    for day, revision in sorted(state.items()):
+        eligible = runs(revision)
+        for i, p in enumerate(revision["components"]):
+            a, b = max(start, p["start"]), min(end, p["end"])
+            if a >= b:
+                continue
+            reference = next((r["start"] for r in eligible if r["start"] <= p["start"] < r["end"]), None) if p["eligible"] else None
+            value = dict(day=day, reference=reference, eligible=p["eligible"], reason=p["reason"])
+            events.setdefault(a, []).append(((day, i), value))
+            events.setdefault(b, []).append(((day, i), None))
+    cov = clipped(coverage, start, end, ("state", "reason"))
+    points = sorted({start, end, *events, *(p[k] for p in cov for k in ("start", "end"))})
+    active, result, ci = {}, [], 0
+    for a, b in zip(points, points[1:]):
+        for key, value in events.get(a, []):
+            if value is None:
+                active.pop(key, None)
+            else:
+                active[key] = value
+        while ci < len(cov) and cov[ci]["end"] <= a:
+            ci += 1
+        c = cov[ci] if ci < len(cov) and cov[ci]["start"] <= a else None
+        owner = next(iter(active.values())) if len(active) == 1 else None
+        if not active:
+            kind, reason = "unknown", "calendarUnmentioned"
+        elif len(active) > 1:
+            kind, reason = "ambiguous", "calendarOwnership"
+        elif not owner["eligible"]:
+            kind, reason = "closed", owner["reason"]
         else:
-            step = timeframe * 60_000
-            diagnostics["droppedTailDuration"] += sum(max(0, min(b, end)-max(a+(b-a)//step*step, warmupStart)) for a,b in blocks(relevant[-1]))
-        released = {}
-        for i, revision in enumerate(revisions):
-            clock = revision["knownAt"] or 0
-            next_clock = revisions[i+1]["knownAt"] if i+1 < len(revisions) else end+1
-            candidates = _buckets(revision, timeframe, warmupStart, end)
-            # A later correction cannot replace an already released boundary/value.
-            available_defs = {a: (b, spans) for a,b,spans in candidates}
-            for key, old in released.items():
-                if available_defs.get(key) != old:
-                    diagnostics["exclusions"].append("calendarRevisionConflict")
-                    require(not strict, "material post-release calendar correction", "calendarRevisionConflict")
-            for a, b, spans in candidates:
-                release = max(b, clock)
-                key = a
-                if key in released or release >= next_clock or release > end:
-                    continue
-                # Diagnostics preserve the original release even when a correction
-                # shifts its anchor. Overlapping replacements are not new decisions.
-                if released and (timeframe == 1440 or any(a < old_end and old_start < b for old_start, (old_end, _) in released.items())):
-                    continue
-                if a < warmupStart or b > end:
-                    diagnostics["exclusions"].append("incompleteInputs")
-                    continue
-                if any(x % STEP or y % STEP for x,y in spans):
-                    diagnostics["exclusions"].append("unalignedCalendarBoundary")
-                    continue
-                if any(p["start"] < y and x < p["end"] for p in bad for x,y in spans):
-                    continue
-                released[key] = (b, spans)
-                # Sorted boundary searches avoid scanning every source row for
-                # every target bucket. Daily spans stay separate across closures.
-                stamps = rows["timestamp"].to_numpy()
-                pieces = [rows.iloc[np.searchsorted(stamps, x):np.searchsorted(stamps, y)] for x,y in spans]
-                selected = pd.concat(pieces, ignore_index=True) if len(pieces) > 1 else pieces[0]
-                selected = selected.loc[selected["tradingDate"] == day["tradingDate"]]
-                if selected.empty:
-                    continue
-                volume = sum(int(v) for v in selected["volumeContracts"])
-                require(volume <= 2**63-1, "aggregated contract volume overflow", "volume_overflow")
-                emitted.append(dict(timestamp=a, end=b, availableAt=release, tradingDate=day["tradingDate"],
-                                    open=float(selected.iloc[0]["open"]), high=float(selected["high"].max()),
-                                    low=float(selected["low"].min()), close=float(selected.iloc[-1]["close"]), volumeContracts=volume))
-        if timeframe == 1440 and not released:
-            diagnostics["exclusions"].append("notYetReleased" if all(b > end or (r["knownAt"] or 0) > end for r in relevant for _,b,_ in _buckets(r,timeframe,warmupStart,end)) else "incompleteInputs")
-    emitted.sort(key=lambda row: (row["availableAt"], row["timestamp"]))
-    require(len({(r["tradingDate"], r["timestamp"]) for r in emitted}) == len(emitted), "duplicate target release")
-    diagnostics["completeNonemptyTargetCount"] = len(emitted)
-    diagnostics["ready"] = bool(emitted) and not bad and not diagnostics["exclusions"]
-    return emitted, diagnostics
+            kind, reason = (c["state"], c["reason"]) if c else ("unknown", "coverageUnmentioned")
+        result.append(dict(start=a, end=b, state=kind, reason=reason,
+                           tradingDate=owner["day"] if owner else None,
+                           blockStart=owner["reference"] if owner else None,
+                           eligible=bool(owner and owner["eligible"])))
+    return result
+
+
+def intersecting(spans, starts, a, b):
+    from bisect import bisect_right
+    i = max(0, bisect_right(starts, a)-1)
+    while i < len(spans) and spans[i]["start"] < b:
+        if spans[i]["end"] > a:
+            yield spans[i]
+        i += 1
+
+
+def classify(rows, state, evidence):
+    """Same row classifier for current base and each historical release snapshot."""
+    starts = [p["start"] for p in evidence]
+    by_day = {d: runs(r) for d,r in state.items()}
+    result = []
+    for row in rows.itertuples(index=False):
+        parts = list(intersecting(evidence, starts, row.timestamp, row.end))
+        reference = next((r for r in by_day.get(row.tradingDate, [])
+                          if r["start"] == row.blockStart and r["start"] < row.end and row.timestamp < r["end"]), None)
+        if any(p["state"] in ("unknown", "partialTail", "mixedUnresolved") for p in parts):
+            status = "coverage_unavailable"
+        elif any(p["state"] == "ambiguous" for p in parts) or reference is None:
+            status = "calendar_reference_unavailable"
+        elif not reference["start"] <= row.timestamp < row.end <= reference["end"]:
+            status = "eligibilityBoundary"
+        elif any(p["state"] != "covered" or p["tradingDate"] != row.tradingDate or p["blockStart"] != row.blockStart for p in parts):
+            status = "calendar_reference_unavailable"
+        else:
+            status = "usable"
+        result.append(status)
+    return result
+
+
+def projection(state, relevant, start, end, timeframe):
+    """Scoped facts include empty withdrawals; provenance and irrelevant clocks do not."""
+    result = []
+    step = timeframe * 60_000
+    for day in sorted(relevant):
+        revision = state.get(day)
+        parts = clipped(revision["components"], start, end, ("eligible", "reason")) if revision else []
+        if timeframe == 1440 and revision:
+            scope = revision["dateScope"]
+            fact = dict(complete=revision["complete"], dateScope={k: scope[k] for k in ("start", "end")} if scope else None,
+                        components=clipped(revision["components"], 0, MAX_STAMP, ("eligible", "reason")))
+        else:
+            boundaries = [dict(reference=r["start"], established=r["established"],
+                               nextBoundary=min(r["end"], r["start"]+((min(end,r["end"])-r["start"]+step-1)//step)*step))
+                          for r in runs(revision) if r["start"] < end and start < r["end"]] if revision else []
+            fact = dict(components=parts, boundaries=boundaries)
+        result.append(dict(tradingDate=day, definition=fact))
+    return result
+
+
+def candidates(state, timeframe, start, end):
+    """Bounded candidates carry their exact contributing date/block intervals."""
+    result, exclusions = [], set()
+    for day, revision in sorted(state.items()):
+        if not any(p["start"] < end and start < p["end"] for p in revision["components"]):
+            continue
+        blocks_ = runs(revision)
+        if timeframe == 1440:
+            if revision["complete"] and blocks_:
+                result.append((day, blocks_[0]["start"], blocks_[-1]["end"],
+                               tuple((r["start"], r["end"], r["start"]) for r in blocks_)))
+            continue
+        step = timeframe * 60_000
+        for r in blocks_:
+            a, b = r["start"], r["end"]
+            if a >= end or b <= start:
+                continue
+            if timeframe != 5 and not r["established"]:
+                exclusions.add("anchorUnestablished")
+                continue
+            anchor = ((a+STEP-1)//STEP)*STEP if timeframe == 5 else a
+            first = anchor + max(0, (start-anchor)//step)*step
+            stop = min(b-step+1, end)
+            require(len(result)+max(0,(stop-first+step-1)//step) <= MAX_ROWS, "too many target buckets")
+            result.extend((day,t,t+step,((t,t+step,a),)) for t in range(first,stop,step))
+    return result, exclusions
+
+
+def overlaps(left, right):
+    return any(a < y and x < b for a,b,_ in left for x,y,_ in right)
+
+
+def evaluate(rows, context, *, start, end, warmupStart, timeframeMinutes, strict=True):
+    """Evaluate simultaneous notices, then releases; bind these same scoped facts."""
+    import numpy as np
+    timeframe = timeframeMinutes
+    require(type(timeframe) is int and timeframe in (5,60,120,240,1440), "unsupported MOEX timeframe")
+    for value in (start,end,warmupStart):
+        integer(value,"request timestamp")
+        require(value % STEP == 0,"request must use 5m boundaries")
+    require(warmupStart <= start < end and (end-warmupStart)//STEP <= MAX_ROWS,"invalid/unbounded request")
+    require(type(strict) is bool, "strict must be boolean")
+    days = context["calendar"]["dates"]
+    relevant = {d["tradingDate"] for d in days if any(
+        p["start"] < end and warmupStart < p["end"] for r in known_revisions(d,end) for p in r["components"])}
+    relevant.update(rows["tradingDate"].tolist())
+    clocks = sorted({0, *(r["knownAt"] or 0 for d in days for r in known_revisions(d,end))})
+    emitted, released, history, exclusions, errors = [], [], [], set(), set()
+    stamps = rows["timestamp"].to_numpy()
+    final_state = final_evidence = final_status = None
+    previous = None
+    for i, clock in enumerate(clocks):
+        state = snapshot(context,clock)
+        evidence = segments(state,context["coverage"],warmupStart,end)
+        statuses = classify(rows,state,evidence)
+        facts = projection(state,relevant,warmupStart,end,timeframe)
+        if facts != previous:
+            history.append(dict(knownAt=clock, dates=facts))
+            previous = facts
+        next_clock = clocks[i+1] if i+1 < len(clocks) else end+1
+        defs, local_exclusions = candidates(state,timeframe,warmupStart,end)
+        definitions = set(defs)
+        evidence_starts = [p["start"] for p in evidence]
+
+        def inputs(candidate):
+            day,a,b,spans = candidate
+            reasons, indices = set(), []
+            for x,y,reference in spans:
+                for p in intersecting(evidence,evidence_starts,x,y):
+                    if p["state"] in ("unknown","partialTail","mixedUnresolved"):
+                        reasons.add("coverage_unavailable")
+                    elif p["state"] != "covered" or p["tradingDate"] != day or p["blockStart"] != reference:
+                        reasons.add("calendar_reference_unavailable")
+                for j in range(int(np.searchsorted(stamps,x)),int(np.searchsorted(stamps,y))):
+                    indices.append(j)
+                    if statuses[j] != "usable":
+                        reasons.add(statuses[j])
+                    elif rows.iloc[j]["tradingDate"] != day or rows.iloc[j]["blockStart"] != reference:
+                        reasons.add("calendar_reference_unavailable")
+            return reasons, indices
+
+        # A notice can contradict a prior candle even when its replacement has
+        # no in-window candidates. Empty evaluations are never in this ledger.
+        for old in released:
+            reasons,_ = inputs(old)
+            if old not in definitions or reasons:
+                errors.add("calendarRevisionConflict")
+        for candidate in sorted(defs,key=lambda c:(max(c[2],clock),c[0],c[1])):
+            day,a,b,spans = candidate
+            release = max(b,clock)
+            if candidate in released or release >= next_clock or release > end:
+                continue
+            if a < warmupStart or b > end:
+                exclusions.add("incompleteInputs")
+                continue
+            if any(x % STEP or y % STEP for x,y,_ in spans):
+                exclusions.add("unalignedCalendarBoundary")
+                continue
+            reasons, indices = inputs(candidate)
+            if reasons:
+                errors.update(reasons & {"coverage_unavailable","calendar_reference_unavailable"})
+                exclusions.update(reasons)
+                continue
+            if not indices:
+                continue
+            if any(overlaps(spans,old[3]) or timeframe == 1440 and day == old[0] for old in released):
+                exclusions.add("overlappingReplacement")
+                continue
+            selected = rows.iloc[indices]
+            volume = sum(int(v) for v in selected["volumeContracts"])
+            require(volume <= 2**63-1,"aggregated contract volume overflow","volume_overflow")
+            emitted.append(dict(timestamp=a,end=b,availableAt=release,tradingDate=day,
+                                open=float(selected.iloc[0]["open"]),high=float(selected["high"].max()),
+                                low=float(selected["low"].min()),close=float(selected.iloc[-1]["close"]),volumeContracts=volume))
+            released.append(candidate)
+        # Only the final applicable state supplies current-base readiness. A
+        # temporary pre-release withdrawal alone is not a permanent error.
+        final_state,final_evidence,final_status = state,evidence,statuses
+        if i == len(clocks)-1:
+            exclusions.update(local_exclusions)
+    for p in final_evidence:
+        if p["state"] in ("unknown","partialTail","mixedUnresolved"):
+            errors.add("coverage_unavailable")
+        elif p["state"] == "ambiguous":
+            errors.add("calendar_reference_unavailable")
+    errors.update(s for s in final_status if s in ("coverage_unavailable","calendar_reference_unavailable"))
+    dropped = 0
+    for day in sorted(relevant):
+        revision = final_state.get(day)
+        if timeframe == 1440:
+            if revision is None or not revision["complete"]:
+                if not any(c[0] == day for c in released):
+                    errors.add("calendar_incomplete")
+            elif (parts := runs(revision)) and not any(c[0] == day for c in released):
+                if parts[-1]["end"] > end:
+                    exclusions.add("notYetReleased")
+        elif revision and timeframe != 5:
+            step = timeframe*60_000
+            dropped += sum(max(0,min(r["end"],end)-max(r["start"]+(r["end"]-r["start"])//step*step,warmupStart))
+                           for r in runs(revision) if r["established"])
+    # Merge by ownership/coverage, ignoring reason labels only for this counter.
+    covered = []
+    for p in final_evidence:
+        if p["state"] != "covered":
+            continue
+        owner = (p["tradingDate"],p["blockStart"])
+        if covered and covered[-1][1] == p["start"] and covered[-1][2] == owner:
+            covered[-1][1] = p["end"]
+        else:
+            covered.append([p["start"],p["end"],owner])
+    empty = 0
+    for a,b,_ in covered:
+        lo,hi = ((a+STEP-1)//STEP)*STEP,(b//STEP)*STEP
+        count = max(0,(hi-lo)//STEP)
+        present = int(np.searchsorted(stamps,hi)-np.searchsorted(stamps,lo)) if hi > lo else 0
+        empty += max(0,count-present)*STEP
+    exclusions.update(errors)
+    diagnostics = dict(intervals=final_evidence,exclusions=sorted(exclusions),
+        eligibleDuration=sum(p["end"]-p["start"] for p in final_evidence if p["eligible"]),
+        unresolvedDuration=sum(p["end"]-p["start"] for p in final_evidence if p["state"] not in ("closed","covered")),
+        coveredEmptyDuration=empty,droppedTailDuration=dropped,completeNonemptyTargetCount=len(emitted),
+        ready=bool(emitted) and not exclusions)
+    if strict:
+        messages = {"calendarRevisionConflict":"material post-release calendar correction",
+                    "calendar_incomplete":"incomplete trading date definition",
+                    "coverage_unavailable":"unresolved required coverage",
+                    "calendar_reference_unavailable":"unavailable then-effective calendar reference or ownership"}
+        for code,message in messages.items():
+            require(code not in errors,message,code)
+    emitted.sort(key=lambda r:(r["availableAt"],r["timestamp"],r["tradingDate"]))
+    dependencies = dict(history=history, rowClassification=final_status,
+                        releases=[{k:r[k] for k in ("timestamp","end","availableAt","tradingDate")} for r in emitted],
+                        exclusions=sorted(exclusions))
+    return emitted,diagnostics,[s == "usable" for s in final_status],dependencies
+
+
+def aggregate(rows, context, **kwargs):
+    bars,diagnostics,_,_ = evaluate(rows,context,**kwargs)
+    return bars,diagnostics

@@ -9,7 +9,7 @@ import re
 from .errors import DataError
 from .manifest import file_sha256
 
-SCHEMA = "merlin.moex-market-pack.v1"
+SCHEMA = "merlin.moex-market-pack.v2"
 STEP = 300_000
 MAX_JSON = 16 * 1024**2
 MAX_ITEMS = 100_000
@@ -113,6 +113,9 @@ def validate_card(card):
         require(item["kind"] in ("listing", "historyStart", "maturity", "lastTrading"), "date evidence kind")
         require(item["precision"] in ("date", "instant", "unknown"), "date precision")
     require({"listing", "maturity"} <= {x["kind"] for x in evidence}, "listing/maturity provenance required")
+    for key in ("listing", "maturity"):
+        require(any(x["kind"] == key and x["precision"] == "date" and x["value"] == card[key] for x in evidence),
+                f"selected {key} lacks matching date evidence")
     closed(card["financial"], "availability references", "financial metadata")
     require(card["financial"]["availability"] in ("unavailable", "referenceOnly"), "no execution certification")
     for ref in sequence(card["financial"]["references"], "financial references", 64):
@@ -121,6 +124,7 @@ def validate_card(card):
 
 
 def validate_manifest(raw):
+    require(type(raw) is dict and raw.get("schema") == SCHEMA, "unsupported MOEX format; v2 required", "unsupported_format")
     closed(raw, "schema market baseTimeframeMinutes generationId provenance instruments members", "MOEX manifest")
     require((raw["schema"], raw["market"], raw["baseTimeframeMinutes"]) == (SCHEMA, "moexFutures", 5), "unsupported MOEX schema/market/base")
     integer(raw["baseTimeframeMinutes"], "base")

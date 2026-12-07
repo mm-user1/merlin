@@ -2,6 +2,16 @@
 
 ## MOEX data foundation and crypto admission
 
+The v2 follow-up adds revision-local scope/partition admission, incomplete fragments,
+withdrawal/restoration identity (including equal-output histories), simultaneous
+cross-date notices, historical ambiguity, empty-candidate and overlap release controls,
+current-base versus earlier diagnostic targets, selected inclusive trading-date lifetime
+checks at all three boundaries, nested metadata isolation, actual non-ASCII manifest
+overflow, covered-empty unions and each reserved legacy signature. Historical v1 refusal
+is explicit. The weekend card and full-date identity fixture carry matching lifetime/scope
+evidence. Fresh-process import tests simulate an absent Arrow wheel without an install;
+with Arrow present only parquet decoding, not all top-level imports, is deferred.
+
 The separate offline MOEX provider is covered by `tests/pattern_lab/test_moex_data.py`,
 `test_moex_calendar.py`, `test_moex_publication.py` and `test_moex_consumer_admission.py`.
 Run all four through `tools/run_tests.py --keep-temp --` with external temporary
