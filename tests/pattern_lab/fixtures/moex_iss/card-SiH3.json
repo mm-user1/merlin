@@ -1,0 +1,31 @@
+{
+"description": {
+	"columns": ["name", "title", "value", "type", "sort_order", "is_hidden", "precision"], 
+	"data": [
+		["SECID", "Краткий код", "SiH3", "string", 1, 0, null],
+		["NAME", "Наименование серии инструмента", "Фьючерсный контракт Si-3.23", "string", 2, 0, null],
+		["SHORTNAME", "Краткое наименование контракта", "Si-3.23", "string", 3, 0, null],
+		["LATNAME", "Английское наименование", "Si-3.23", "string", 4, 1, null],
+		["DELIVERYTYPE", "Исполнение", "В качестве цены исполнения принимается значение <a href='http:\/\/moex.com\/ru\/markets\/currency\/get-fixing.aspx'>фиксинга на рубль<\/a>, определенное в день исполнения Контракта на основании усредненных цен сделок и заявок, рассчитанных посекундно за период 12:25:01 – 12:30:00 МСК включительно, рассчитываемого в соответствии с <a href='http:\/\/fs.moex.com\/files\/3971'>Методикой<\/a>, умноженное на количество долларов США в Лоте и округленное с точностью до целых по правилам математического округления.", "string", 5, 0, null],
+		["FRSTTRADE", "Начало обращения", "2021-09-24", "date", 9, 0, null],
+		["LSTTRADE", "Последний день обращения", "2023-03-16", "date", 10, 0, null],
+		["LSTDELDATE", "Дата экспирации", "2023-03-16", "date", 11, 0, null],
+		["ASSETCODE", "Код базового актива", "Si", "string", 20, 0, null],
+		["EXECTYPE", "Тип контракта", "Расчетный", "string", 21, 0, null],
+		["LOTSIZE", "Лот", "1000", "number", 22, 0, null],
+		["CONTRACTNAME", "Наименование контракта", "Фьючерсный контракт на курс доллар США - российский рубль", "string", 23, 0, null],
+		["GROUPTYPE", "Группа контрактов", "Валюта", "string", 24, 0, null],
+		["UNIT", "Котировка", "в рублях за лот", "string", 25, 0, null],
+		["TYPENAME", "Вид контракта", "Фьючерс", "string", 9000, 0, null],
+		["GROUP", "Код типа инструмента", "futures_forts", "string", 9001, 1, null],
+		["TYPE", "Тип бумаги", "futures", "string", 10000, 1, null],
+		["GROUPNAME", "Типа инструмента", "Фьючерсы", "string", 10011, 1, null]
+	]
+},
+"boards": {
+	"columns": ["secid", "boardid", "title", "board_group_id", "market_id", "market", "engine_id", "engine", "is_traded", "decimals", "history_from", "history_till", "listed_from", "listed_till", "is_primary", "currencyid", "unit"], 
+	"data": [
+		["SiH3", "RFUD", "Фьючерсы", 45, 22, "forts", 4, "futures", 0, 0, "2021-03-12", "2023-03-16", "2021-03-12", "2023-03-16", 1, null, "P"],
+		["SiH3", "FIQS", "Фьючерсы IQS", 138, 37, "fortsiqs", 4, "futures", 0, 0, null, null, "2021-09-24", "2021-09-24", 0, null, "P"]
+	]
+}}

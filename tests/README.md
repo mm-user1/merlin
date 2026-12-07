@@ -39,6 +39,31 @@ same scanner. Real link privilege failures/skips must remain explicit; unprivile
 Windows junction coverage does not claim file-symlink capability. No elevation or
 security-setting change is part of this gate.
 
+The explicit MOEX collector adds `test_moex_iss.py`, `test_moex_collect.py`,
+`test_moex_update.py` and `test_moex_cli.py`. Include them with all five existing
+MOEX modules above. Synthetic transports exercise full/short/empty pages, exact
+volume, independent wire/decoded/deadline limits, calendar assignment, physical
+overlap, preserved prefix evidence, no-op bytes, resealed relationship contradictions
+and actual CLI exits/streams. Four small hash-pinned public ISS bodies under
+`tests/pattern_lab/fixtures/moex_iss/` test historical metadata/numerics without
+importing ignored research. They are never downloaded/refreshed by tests.
+Recovery tests terminate real child processes at first-journal, stage, phase,
+install, manifest and cleanup boundaries. Foreign files and root/lock identity
+remain protected; broad cleanup and privilege changes are not test mechanisms.
+B03's overlapping aligned 5m tails count a wall-clock interval once while strict
+ownership refusal remains active.
+
+For this collector, run the shared provider group with both
+`test_pattern_lab_collector.py` **and** `test_pattern_lab_recovery.py`, plus provider,
+manifest, lock, attribution and auxiliary tests; then data-input/consumer routes
+and the legacy CLI group with its sole textual-scan deselection. Run one group
+at a time through `tools/run_tests.py`, using an external root and isolated caches.
+Capacity (400,000 rows, 400,001 refusal), bounded B01 measurements, retained 49/37
+calendar probes and the 901-check independent saved-response collector comparison
+have separate source-bound task receipts. No full-suite/Linux/Node/browser claim
+follows from these Windows gates. A live ISS smoke requires separate explicit
+authorization/bounds and runs only after offline checks; fixtures are not live evidence.
+
 ## Offline Strategy Screen report
 
 `test_strategy_screen_report.py`, `test_strategy_screen_report_payload.py` and

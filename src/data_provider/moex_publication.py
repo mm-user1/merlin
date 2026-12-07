@@ -1,4 +1,4 @@
-"""Manifest-last, absent-root-only MOEX fixture publication. Replacement belongs to T02."""
+"""Manifest-last fixture publication and the shared MOEX member writer."""
 from pathlib import Path
 
 from . import moex_manifest as meta
@@ -6,6 +6,27 @@ from .data import new_pack_guard, require_pyarrow
 from .manifest import write_text_atomic, file_sha256
 from .moex_calendar import validate_context
 from .moex_data import arrow_schema, canonical_rows, validate_references, verify_contents
+
+
+def _write_instrument(root, source, checkpoint=lambda name: None):
+    """One member writer shared by fixture publication and owned managed staging."""
+    meta.closed(source, "card context rows", "publication source")
+    ident = meta.validate_card(source["card"])
+    context = validate_context(source["context"])
+    frame = validate_references(canonical_rows(source["rows"], publish=True), context, source["card"])
+    entry = dict(instrumentId=ident, card=source["card"], prices=f"prices/{ident}.parquet", context=f"context/{ident}.json")
+    pa, pq = require_pyarrow()
+    members = {}
+    for key in ("prices", "context"):
+        path = meta.safe_path(root, entry[key])
+        path.parent.mkdir(exist_ok=True)
+        if key == "prices":
+            pq.write_table(pa.Table.from_pandas(frame, schema=arrow_schema(), preserve_index=False), path, compression="zstd", row_group_size=8192)
+        else:
+            write_text_atomic(path, meta.canonical(context).decode())
+        members[entry[key]] = dict(bytes=path.stat().st_size, sha256=file_sha256(path))
+        checkpoint("betweenMembers")
+    return entry, members
 
 
 def publish_pack(root, instruments, *, provenance, _failpoint=None):
@@ -28,25 +49,14 @@ def publish_pack(root, instruments, *, provenance, _failpoint=None):
         write_text_atomic(pending, meta.canonical({"schema": "moex.incomplete.v1", "action": "Inspect this owned incomplete root; publication retries require a new destination."}).decode())
         checkpoint("beforeData")
         entries, members, ids = [], {}, set()
-        pa, pq = require_pyarrow()
         for source in instruments:
             check_owned()
             meta.closed(source, "card context rows", "publication source")
             ident = meta.validate_card(source["card"])
             meta.require(ident not in ids and len(ids) < 1024, "duplicate/oversized roster")
             ids.add(ident)
-            context = validate_context(source["context"])
-            frame = validate_references(canonical_rows(source["rows"], publish=True), context, source["card"])
-            entry = dict(instrumentId=ident, card=source["card"], prices=f"prices/{ident}.parquet", context=f"context/{ident}.json")
-            for key in ("prices", "context"):
-                path = meta.safe_path(owned, entry[key])
-                path.parent.mkdir(exist_ok=True)
-                if key == "prices":
-                    pq.write_table(pa.Table.from_pandas(frame, schema=arrow_schema(), preserve_index=False), path, compression="zstd", row_group_size=8192)
-                else:
-                    write_text_atomic(path, meta.canonical(context).decode())
-                members[entry[key]] = dict(bytes=path.stat().st_size, sha256=file_sha256(path))
-                checkpoint("betweenMembers")
+            entry, written = _write_instrument(owned, source, checkpoint)
+            members.update(written)
             entries.append(entry)
         document = dict(schema=meta.SCHEMA, market="moexFutures", baseTimeframeMinutes=5,
                         provenance=provenance, instruments=sorted(entries, key=lambda e: e["instrumentId"]), members=members)

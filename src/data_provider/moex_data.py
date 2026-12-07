@@ -102,6 +102,10 @@ class MoexSlice:
 class _Session:
     def __init__(self, root, guard):
         self.root, self.guard, self.active = root, guard, True
+        # A partial/foreign marker is still a barrier, before trusting a manifest.
+        # Keep this local: ordinary readers do not import acquisition/recovery code.
+        if any((root/name).exists() or (root/name).is_symlink() for name in (".moex-update.json","..moex-update.json.tmp", ".collection.json.tmp", ".manifest.json.tmp")) or any(root.glob('.moex-stage-*')):
+            raise PendingError("MOEX managed update is pending; use explicit offline recover/abort.")
         path = meta.safe_path(root / "manifest.json")
         if not path.is_file():
             raise PendingError("MOEX publication is absent/incomplete; inspect the owned root before retrying.")

@@ -63,8 +63,8 @@ offline compatibility rules belong to the
 
 ## MOEX data foundation
 
-This separate offline route handles dated RFUD futures prices for MXI/CR/Si/BR,
-not financial execution. It does not collect data, infer historical completeness,
+This separate reader handles dated RFUD futures prices for MXI/CR/Si/BR,
+not financial execution. It stays offline and does not infer historical completeness,
 create continuous contracts or dispatch through the legacy crypto APIs. Current
 Merlin, Strategy Lab and Pattern Lab study/account routes reject its manifest with
 `unsupported_market`, including mixed legacy/MOEX headers. Crypto preserves ordinary
@@ -287,5 +287,165 @@ validates the exact canonical serialized manifest byte length against
 pre-manifest roots remain unreadable and inspectable as incomplete; a crash after
 publication leaves a complete verifiable generation. Do not retry over that root.
 This is process-interruption behavior, not a filesystem-wide power-loss guarantee.
-Existing-generation replacement and live collection belong to later work; the
-crypto managed-update journal must not be used on MOEX packs.
+This fixture API remains absent-root-only. Explicit managed collection and updates
+use the separate MOEX route below; the crypto journal is never used on MOEX packs.
+
+## Explicit MOEX ISS collection and recovery
+
+`moex_collect.catalogue(request, root)`, `collect(request, root)` and
+`update(request, root)` acquire public RFUD one-minute trade candles for an explicit
+dated roster. Acquisition alone accepts injectable `transport`, `clock` and
+`progress` for offline testing. `moex_update.verify(root)`, `recover(root)` and
+`abort(root)` are offline. Each public operation holds the persistent exclusive
+`.pack-lock`, including network fetching. Readers never download data. All current
+Merlin, Strategy Lab and Pattern Lab account/study consumers still reject MOEX.
+
+The Pattern Lab CLI exposes these as `python -B -m tools.pattern_lab moex-data`:
+
+```text
+catalogue --request candidates.json --output-root NEW_DIRECTORY
+collect   --request collection.json --data-root NEW_DIRECTORY
+update    --request complete-desired-roster.json --data-root EXISTING_PACK
+verify    --data-root EXISTING_PACK
+recover   --data-root EXISTING_PACK
+abort     --data-root EXISTING_PACK
+```
+
+JSON status is on stdout; progress/errors are on stderr. Exits are 0 for complete
+success/no-op, 1 for published/verified incomplete coverage or requested references
+(including incomplete no-op), 2 for input/source/integrity/resource failure, 3 Busy,
+4 pending and 130 interruption. Catalogue discrepancy is exit 1 and reports each
+candidate as supported/unavailable/conflict. Status separates integrity, coverage,
+references and `noOp`; per-instrument diagnostics and acquisition counters are
+explicit. Aborting an initial staging operation succeeds without claiming a pack.
+
+### Closed requests and source assumptions
+
+Catalogue uses schema `moex.catalogue-request.v1` and keys `schema, candidates,
+transport, limits`; collection uses `moex.collection-request.v1` and keys `schema,
+instruments, transport, limits, evidencePolicy`. Each candidate has exactly
+`family, secId, listing, maturity`. Collection entries additionally have `start,
+end, calendarPath, calendarSha256`. Roster size is 1–128. Families are MXI/CR/Si/BR;
+SECID is case-sensitive. ISO listing/maturity must match RFUD board `listed_from`
+and description `LSTDELDATE`. Distinct FRSTTRADE/history/last-trade facts remain
+evidence; they do not replace selected identity or certify an intraday expiry clock.
+The disputed prefix before a later first-trade fact remains unavailable. Duplicate
+source SECIDs, including different listing aliases, are refused.
+
+Bounds are explicit, half-open, 5m-aligned UTC `YYYY-MM-DDTHH:MM:SSZ`. There is no
+latest/history/warmup default. Calendar files contain the existing v2 `calendar`
+object. `evidencePolicy` has exactly `omissionAssumption: "providerRelativeSparse"`,
+boolean `dailyHistory`, and `calendarEvidence`, a list of `{id,path,sha256}`.
+Every phase and declared scope source reference must resolve uniquely to supplied
+bytes. Paths resolve beside the request; links/reparse ancestors and aliases into
+the data root are refused. IDs are nonempty and at most 256 characters. SHA-256
+pins must match actual files; all-zero illustrative hashes are rejected. No URL in
+calendar evidence is followed automatically. Calendar truth remains the caller's
+evidenced claim, not a result inferred from absent prices.
+
+`transport` has exactly `scheme` (http/https), `requestsPerSecond` (0 < rate <= 1),
+`timeoutSeconds` (0 < timeout <= 60), and integer `maxAttempts` (1–3).
+Anonymous HTTP is unauthenticated; HTTPS verifies certificates. Redirects and
+silent scheme fallback are disabled. `limits` requires positive integers:
+
+| Key | Hard ceiling |
+| --- | ---: |
+| maxRequests | 15,000 total attempts, including retries/confirmations |
+| maxResponseBytes | 8 MiB each, independently for wire and decoded bytes |
+| maxTotalResponseBytes | 650 MiB each, independently for wire and decoded bytes |
+| maxElapsedSeconds | 50,400, monotonic deadline including pacing and retries |
+| maxScratchBytes | 1 GiB, including staged pages/pins/replacements and diagnostics |
+
+These are admission ceilings, not acquisition authorization or defaults. Requests
+are <=1 MiB; each calendar/source <=16 MiB, distinct aggregate <=64 MiB, and at most
+512 local evidence entries. Process one expanded calendar/member at a time. Managed
+price members admit <=400,000 rows and <=64 MiB serialized Parquet, preflighted
+before old-member decode and before applying targets. Fixed managed limits also
+apply to offline verification/recovery. Free disk must retain >=10 GiB and enough
+forecast write space plus 64 MiB reserve. Failure preserves pending ownership;
+never enlarge budgets implicitly.
+
+Candle traversal validates the complete named table and actual civil-date query
+before clipping. Full 500-row pages advance by 495 and require exact five-record
+overlap. A short page requires an empty first-unseen offset and an unchanged tail
+repeat; an initially empty page is repeated. Missing tables, errors, changed tails
+and wrong-day rows are failures, never empty coverage. Inclusive minute-opening
+border ends gain one minute. Missing/ambiguous interval-1 borders leave source
+coverage unavailable. A supported bucket must be wholly within borders and closed
+at least two minutes before frozen acquisition time.
+
+Minute volume is parsed from exact decimal tokens and summed with wide integers,
+then checked for int64 overflow on stored rows. Sparse opens, zero-volume observed
+minutes and first/last offsets survive. An empty eligible bucket creates no row.
+Ownership is determined from all notices known by bucket end; a later owner never
+turns withheld observations into covered-empty. Off-grid mixed phases retain the
+whole aggregate as quarantined `mixedUnresolved`, including ineligible minutes.
+Entirely closed observations are excluded with counts/volume; unknown/unfinished
+observations retain exact prefixes. Later contradictions stay explicit. Retrospective
+reconstruction and announcement-mode assignment are different claims.
+
+Requested daily history uses selected trading-date ownership (including prior
+evenings/weekends), exact identity/cursor checks and explicit missing rows. Missing
+references on observed eligible dates give incomplete availability; valid nulls stay
+null. Named values retain exact decimal tokens. CLOSE and SETTLEPRICE are distinct;
+there are no invented publication clocks or financial execution guarantees.
+
+### Managed evidence, updates and failure recovery
+
+Managed packs retain the v2 layout and add `collection.json` plus
+`collection-evidence.jsonl.gz`. One canonical manifest provenance string
+`moex.collection.v1:<byte-length>:<sha256>` binds state; state binds exact evidence
+bytes. State contains only the parent generation, never its own/target hash.
+Producer source hashes cover the MOEX helpers and reused reader dependencies
+separately from unchanged legacy `READER_MODULES`. Fixture packs have no collector
+binding and cannot be adopted by update. Ordinary `inspect_pack(verify=True)`
+checks prices/context; `moex-data verify` additionally checks managed relationships.
+
+Closed internal key sets are maintained in `moex_update.py` (`SERIES_KEYS`,
+`ACQUISITION_KEYS`, `SOURCE_KEYS`) and enforced by the offline verifier. The state
+schema is `moex.collection.v1`; JSONL record types are body/chunk/source. Embedded
+card/border/daily/local/calendar/prefix payloads use hash-deduplicated consecutive
+<=64 KiB binary chunks, while distinct retrievals remain distinct source facts.
+Ordinary candle pages retain exact query/offset/time/status/length/hash/count/range
+receipts, not a permanent raw replay archive. Exact pages occupy one bounded
+temporary stream until range conversion and overlap checks finish. Boundary examples
+are explicitly limited to 64 per acquisition; extensive exclusions are sampled.
+
+State <=16 MiB; evidence <=32 MiB gzip, <=128 MiB decoded, <=250,000 records,
+<=256 KiB/line. Oversized evidence fails before applying; required old provenance
+is never dropped. Diagnostic runs encode per-bucket counts and overlay only fetched
+ranges, so rechecks do not double-count current observations. `overfetchMinutes`
+counts whole-query overfetch across retained acquisitions, separately from current
+excluded/withheld/eligible/ineligible observations and quarantine/contradiction
+counts. Ordinary hash-only receipts cannot certify every discarded minute offline.
+
+Updates require the complete desired roster, no dropped series or shrinking ranges,
+and frozen daily-history policy. The old verified generation fixes seven elapsed
+days of head/tail overlap, including closures. New retreating borders cannot reduce
+that obligation. Compare physical rows (including quarantine) and covered-empty
+membership in both directions. Old material calendar facts throughout retained
+history cannot be repaired; a new pack requires separate authorization. Equivalent
+labels or retrieval clocks alone preserve exact no-op bytes. Unresolved source
+coverage may improve only in fetched ranges under unchanged calendar facts and
+exact retained-minute-prefix checks. Older holes remain explicit. Retained daily
+values cannot change/disappear; explicitly absent rows may be filled. Equal 5m
+aggregates cannot authenticate unchanged interior minutes across downloads.
+
+`.moex-update.json` records staging/applying, original root/lock filesystem identity,
+exact planned instrument/pin paths and base/target bindings. Any canonical/reserved
+temporary journal or unexplained collector stage blocks public shallow/full reads
+and updates. Empty/lock-only roots or partial first temporaries prove no ownership:
+preserve them and use a fresh absent destination. Only explicit recover/abort may
+admit a fully validated first temporary. Canonical staging dominates a valid
+same-operation phase-change temporary. Malformed/conflicting residue is preserved.
+
+Staging failures leave authoritative base bytes unchanged. Abort validates the old
+base, removes only enumerated owned stage files, and clears journal last. Applying
+cannot be aborted. Normal apply and offline recovery share all-target preflight:
+every destination is old/absent-if-new/already-target, every needed source is bound,
+and the composed target fully verifies before any install. Manifest is installed
+last. A crash may leave an intentionally unreadable mixture requiring forward
+recovery. Installed target bytes suffice after moved sources or partial/complete
+stage removal. Success receipts are deterministic per operation; retries do not
+rewrite them. Root and lock are never replaced/deleted. Unrelated files remain.
+This certifies cooperative process-interruption recovery, not hardware power loss.

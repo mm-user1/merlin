@@ -221,6 +221,13 @@ and, for ordinary v2 monthly analysis, `scipy==1.16.3`, all pinned in root
 `requirements.txt`. Those two packages alone are not a standalone environment;
 Pattern Lab never installs dependencies itself.
 
+MOEX RFUD acquisition is a separate explicit route:
+`python -B -m tools.pattern_lab moex-data {catalogue,collect,update,verify,recover,abort}`.
+Acquisition requires a closed request with dated identities, UTC bounds, pinned
+calendar evidence and explicit resource limits. It never runs during reads and
+does not enable MOEX strategy/account execution. See the [provider contract](../src/data_provider/README.md#explicit-moex-iss-collection-and-recovery)
+for exact command arguments, incomplete/no-op exits and offline recovery.
+
 ```bash
 python -m tools.pattern_lab --help
 python -m tools.pattern_lab collect --universe tools/pattern_lab/configs/universe.json \

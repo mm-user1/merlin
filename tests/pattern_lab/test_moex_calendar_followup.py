@@ -171,3 +171,14 @@ def test_canonical_tail_labels_and_anchor_limits(tmp_path,kind,tail):
     assert s.diagnostics["droppedTailDuration"] == tail
     assert len(s.base) == len(s.bars) == 1 and s.bars.volumeContracts.tolist() == [1]
     assert s.bars.timestamp.tolist() == [at(stamp)] and s.diagnostics["exclusions"] == []
+
+
+def test_shared_aligned_tail_is_counted_once_and_ownership_still_refused(tmp_path):
+    item=fixture([day(A,(-10,(0,10),True,[(0,9,True),(9,10,False)])),
+                  day(B,(-10,(5,9),True,[(5,9,True)]))],[(0,A,0,1)])
+    result=read(tmp_path/'diagnostic',item,timeframe=5,left=0,right=10,strict=False)
+    assert result.diagnostics['droppedTailDuration']==240000
+    assert result.diagnostics['exclusions']==['calendar_reference_unavailable']
+    assert result.bars[['timestamp','end','volumeContracts']].values.tolist()==[[at(0),at(5),1]]
+    with pytest.raises(DataError) as error:read(tmp_path/'strict',item,timeframe=5,left=0,right=10)
+    assert error.value.error_code=='calendar_reference_unavailable'

@@ -1,0 +1,33 @@
+{
+  "source": "Exact archived R02 public MOEX ISS bodies; never refreshed by tests.",
+  "files": [
+    {
+      "path": "card-SiH3.json",
+      "sha256": "bc7ac4671da1adc432c3e1362d72ac80e0e75bcbb11e95a225d69532e9cba304",
+      "bytes": 3230,
+      "url": "http://iss.moex.com/iss/securities/SiH3.json?iss.meta=off",
+      "retrievalUTC": "2026-12-07T05:48:24.765004+00:00"
+    },
+    {
+      "path": "borders-BRG3.json",
+      "sha256": "22182dbc3d30e5e9eb31ea5a5d4145992424b39e70b62affe79fb5b3fefaa29d",
+      "bytes": 840,
+      "url": "http://iss.moex.com/iss/engines/futures/markets/forts/boards/RFUD/securities/BRG3/candleborders.json?iss.meta=off",
+      "retrievalUTC": "2026-12-07T05:51:48.571920+00:00"
+    },
+    {
+      "path": "history-SiH3.json",
+      "sha256": "776739fa5175ccb5874d18bce15e7fcd2b629c347bc4981bfcbae29b5dbfadc8",
+      "bytes": 1216,
+      "url": "http://iss.moex.com/iss/history/engines/futures/markets/forts/boards/RFUD/securities/SiH3.json?iss.meta=off&from=2023-03-13&till=2023-03-16",
+      "retrievalUTC": "2026-12-07T05:51:39.224081+00:00"
+    },
+    {
+      "path": "expiry-BRG3.json",
+      "sha256": "70c5c72cff7245c4d30548c19021bd37bdb3711d154b9aae4162052086b53c34",
+      "bytes": 1839,
+      "url": "http://iss.moex.com/iss/engines/futures/markets/forts/boards/RFUD/securities/BRG3/candles.json?interval=1&iss.meta=off&from=2023-02-01%2018:15&till=2023-02-01%2019:15",
+      "retrievalUTC": "2026-12-07T05:51:44.572632+00:00"
+    }
+  ]
+}

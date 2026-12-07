@@ -1,0 +1,527 @@
+"""Explicit RFUD collection using supplied calendars; no financial execution."""
+from __future__ import annotations
+
+from copy import deepcopy
+from datetime import datetime, date, timezone
+from decimal import Decimal
+import hashlib
+from importlib import import_module
+from itertools import groupby
+import json
+from pathlib import Path
+import re
+import sys
+
+from . import moex_manifest as meta
+from . import moex_calendar as calendar
+from . import moex_data as data
+from . import moex_iss as iss
+from . import moex_update as managed
+from .moex_publication import _write_instrument
+from .manifest import write_text_atomic
+from .pack_lock import pack_guard
+from .errors import DataError, PendingError
+
+ASSETS={'MXI':'MXI','CR':'CNY','Si':'Si','BR':'BR'}
+DAY=86400000
+
+
+def utc(value):
+    meta.require(type(value) is str and re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z',value),'canonical UTC bound required')
+    try: stamp=int(datetime.strptime(value,'%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc).timestamp()*1000)
+    except ValueError:meta.fail('invalid UTC bound')
+    meta.integer(stamp,'UTC bound');meta.require(stamp%meta.STEP==0,'5m aligned bound required')
+    return stamp
+
+
+def iso_day(value):
+    meta.require(type(value) is str and re.fullmatch(r'\d{4}-\d{2}-\d{2}',value),'ISO date required')
+    try:meta.require(date.fromisoformat(value).isoformat()==value,'canonical date')
+    except ValueError:meta.fail('invalid ISO date')
+    return value
+
+
+def calendar_sources(value):
+    meta.closed(value,'mode dates','calendar input')
+    refs=set()
+    for day in value['dates']:
+        for revision in day['revisions']:
+            meta.require(bool(revision['sourceRefs']),'phase evidence is required')
+            refs.update(revision['sourceRefs'])
+            if revision['dateScope'] is not None:refs.update(revision['dateScope']['sourceRefs'])
+    return refs
+
+
+def _calendar(raw):
+    value=json.loads(raw,object_pairs_hook=meta._pairs,parse_constant=lambda x:meta.fail('nonfinite calendar'))
+    placeholder=dict(calendar=value,coverage=[],assurance=dict(kind='syntheticDeclared',provider='input admission',
+        requestStart=0,requestEnd=meta.STEP,overlapChecked=True,tailChecked=True,omissionAssumption='structure only',sourceRefs=['structure']))
+    calendar.validate_context(placeholder);calendar_sources(value)
+    return value
+
+
+def request_file(path, root, *, catalogue=False):
+    path=meta.safe_path(path);root=meta.safe_path(root)
+    meta.require(path.is_file() and path.stat().st_size<=iss.MIB,'request byte limit','resource_limit')
+    request=meta.read_json(path)
+    key='candidates' if catalogue else 'instruments'
+    meta.closed(request,'schema '+key+' transport limits'+('' if catalogue else ' evidencePolicy'),'request')
+    meta.require(request['schema']==('moex.catalogue-request.v1' if catalogue else 'moex.collection-request.v1'),'request schema')
+    iss.options(request['transport'],request['limits'])
+    entries=meta.sequence(request[key],'explicit roster',128);meta.require(bool(entries),'empty roster')
+    seen=set();files={};total=0
+    def pin(relative,digest):
+        nonlocal total
+        meta.require(type(relative) is str and relative and type(digest) is str and re.fullmatch('[0-9a-f]{64}',digest) and digest!='0'*64,'input path/hash')
+        source=meta.safe_path(path.parent/relative)
+        meta.require(not source.resolve().is_relative_to(root.resolve()) and not root.resolve().is_relative_to(source.resolve()),'input aliases data/stage root','unsafe_path')
+        meta.require(source.is_file() and source.stat().st_size<=16*iss.MIB,'input file limit','resource_limit')
+        info=managed.blob(source);meta.require(info['sha256']==digest,'input hash mismatch')
+        name=str(source.resolve())
+        if name not in files:total+=info['bytes'];files[name]=info
+        meta.require(total<=64*iss.MIB,'aggregate input limit','resource_limit')
+        return name
+    local={}
+    if not catalogue:
+        policy=request['evidencePolicy'];meta.closed(policy,'omissionAssumption dailyHistory calendarEvidence','evidence policy')
+        meta.require(policy['omissionAssumption']=='providerRelativeSparse' and type(policy['dailyHistory']) is bool,'explicit provider-relative/reference policy')
+        for row in meta.sequence(policy['calendarEvidence'],'calendar evidence',512):
+            meta.closed(row,'id path sha256','calendar source')
+            ident=row['id'];meta.require(type(ident) is str and 0<len(ident)<=256 and ident.strip()==ident and ident not in local,'unique local source ID')
+            local[ident]=pin(row['path'],row['sha256'])
+    normalized=[]
+    for row in entries:
+        meta.closed(row,'family secId listing maturity'+('' if catalogue else ' start end calendarPath calendarSha256'),'candidate')
+        meta.require(row['family'] in ASSETS and type(row['secId']) is str and re.fullmatch(r'[A-Za-z0-9.-]{1,32}',row['secId']),'candidate family/SECID')
+        iso_day(row['listing']);iso_day(row['maturity']);meta.require(row['listing']<=row['maturity'],'candidate lifetime')
+        meta.require(row['secId'] not in seen,'duplicate RFUD source contract/alias');seen.add(row['secId'])
+        entry={k:row[k] for k in ('family','secId','listing','maturity')}
+        if not catalogue:
+            entry.update(start=utc(row['start']),end=utc(row['end']))
+            meta.require(entry['start']<entry['end'] and (entry['end']-entry['start'])//meta.STEP<=meta.MAX_ROWS,'managed bounds limit')
+            entry['calendarFile']=pin(row['calendarPath'],row['calendarSha256'])
+            # One expanded calendar at a time; it is rechecked when pinned in staging.
+            value=_calendar(Path(entry['calendarFile']).read_bytes())
+            meta.require(calendar_sources(value)<=set(local),'unresolved local calendar source')
+        normalized.append(entry)
+    return request,normalized,local,files
+
+
+def validate_card_response(document, candidate):
+    description=iss.table(document,'description',('name','value'))
+    meta.require(len({r['name'] for r in description})==len(description),'duplicate card description','source_error')
+    desc={r['name']:r['value'] for r in description}
+    boards=iss.table(document,'boards',('secid','boardid','engine','market','listed_from','history_from','history_till'))
+    matches=[r for r in boards if (r['secid'],r['boardid'],r['engine'],r['market'])==(candidate['secId'],'RFUD','futures','forts')]
+    meta.require(len(matches)==1,'historical RFUD identity unavailable','source_unavailable')
+    board=matches[0]
+    meta.require(desc.get('SECID')==candidate['secId'] and desc.get('ASSETCODE')==ASSETS[candidate['family']],'dated card identity/family mismatch','source_conflict')
+    meta.require(board['listed_from']==candidate['listing'] and desc.get('LSTDELDATE')==candidate['maturity'],'selected RFUD listing/maturity conflict','source_conflict')
+    evidence=[]
+    for kind,value,label in [('listing',board['listed_from'],'RFUD listed_from'),('maturity',desc['LSTDELDATE'],'description LSTDELDATE'),
+        ('listing',desc.get('FRSTTRADE'),'description FRSTTRADE'),('historyStart',board['history_from'],'RFUD history_from'),
+        ('lastTrading',board['history_till'],'RFUD history_till'),('lastTrading',desc.get('LSTTRADE'),'description LSTTRADE')]:
+        if value is not None:evidence.append(dict(kind=kind,value=str(value),precision='date' if re.fullmatch(r'\d{4}-\d{2}-\d{2}',str(value)) else 'unknown',source=label))
+    card=dict(venue='MOEX',engine='futures',market='forts',board='RFUD',**{k:candidate[k] for k in ('family','secId','listing','maturity')},
+        units=dict(price=meta.UNITS[candidate['family']],volume='contracts'),dateEvidence=evidence,
+        financial=dict(availability='unavailable',references=[]))
+    meta.validate_card(card)
+    return card
+
+
+def borders_response(document):
+    rows=[r for r in iss.table(document,'borders',('begin','end','interval')) if r['interval']==1 and type(r['interval']) is int]
+    if len(rows)!=1:return None
+    a,b=iss.civil(rows[0]['begin']),iss.civil(rows[0]['end'])
+    meta.require(a%60000==b%60000==0 and a<=b,'invalid minute-opening borders','source_error')
+    return a,b+60000
+
+
+def _minute_json(row):
+    return [row[0],*(str(v) for v in row[1:5]),row[5]]
+
+
+def merge_coverage(old, new, start, end):
+    parts=[]
+    for span in old:
+        if span['start']<start:parts.extend(calendar.clipped([span],span['start'],min(start,span['end']),('state','reason')))
+        if span['end']>end:parts.extend(calendar.clipped([span],max(end,span['start']),span['end'],('state','reason')))
+    parts.extend(new)
+    return calendar.clipped(sorted(parts,key=lambda p:p['start']),0,meta.MAX_STAMP,('state','reason'))
+
+
+COUNT_KEYS='observedMinutes excludedMinutes excludedVolume eligibleMinutes ineligibleMinutes withheldMinutes quarantinedRows contradictedBuckets'
+
+
+def merge_diagnostics(old,new,start,end):
+    parts=[]
+    for run in old:
+        if run['start']<start:parts.append(dict(run,end=min(start,run['end'])))
+        if run['end']>end:parts.append(dict(run,start=max(end,run['start'])))
+    parts.extend(new);result=[]
+    for run in sorted(parts,key=lambda r:r['start']):
+        if result and result[-1]['end']==run['start'] and result[-1]['counts']==run['counts']:result[-1]['end']=run['end']
+        else:result.append(deepcopy(run))
+    return result
+
+
+def diagnostic_counts(runs, overfetch):
+    counts={key:0 for key in COUNT_KEYS.split()}
+    for run in runs:
+        for key in counts:counts[key]+=run['counts'][key]*((run['end']-run['start'])//meta.STEP)
+    return dict(counts,overfetchMinutes=overfetch)
+
+
+def convert(minutes, value, card, start, end, borders, frozen_now, *, prior_prefixes=None, boundary=None, check=lambda:None):
+    """One observed minute group at a time; coverage is assigned at bucket completion."""
+    import pandas as pd
+    context={'calendar':value};groups=iter(groupby(minutes,key=lambda r:r[0]//meta.STEP*meta.STEP))
+    current=next(groups,None);rows=[];coverage=[];prefixes={};observed_dates=set();diagnostics=[]
+    counts={key:0 for key in COUNT_KEYS.split()};counts['overfetchMinutes']=0
+    final=calendar.snapshot(context,frozen_now)
+    while current is not None and current[0]<start:
+        counts['overfetchMinutes']+=sum(1 for _ in current[1]);current=next(groups,None)
+    selected_first=max([card['listing']]+[x['value'] for x in card['dateEvidence'] if x['kind']=='listing' and x['precision']=='date'])
+    for a in range(start,end,meta.STEP):
+        check();b=a+meta.STEP
+        before=dict(counts)
+        observations=list(current[1]) if current is not None and current[0]==a else []
+        if current is not None and current[0]==a:current=next(groups,None)
+        raw=[_minute_json(r) for r in observations]
+        old=(prior_prefixes or {}).get(str(a),[])
+        actual={r[0]:r for r in raw}
+        meta.require(all(actual.get(r[0])==r for r in old),'retained minute prefix changed/disappeared','source_conflict')
+        counts['observedMinutes']+=len(observations)
+        state=calendar.snapshot(context,b)
+        parts=calendar.segments(state,[dict(start=a,end=b,state='covered',reason='traversed')],a,b)
+        owners={(p['tradingDate'],p['blockStart']) for p in parts if p['eligible']}
+        closed=all(p['state']=='closed' for p in parts)
+        unique=len(owners)==1 and all(p['state'] in ('covered','closed') for p in parts)
+        owner=next(iter(owners)) if unique else None
+        counts['eligibleMinutes']+=sum(any(p['eligible'] and p['start']<=r[0]<p['end'] for p in parts) for r in observations)
+        counts['ineligibleMinutes']+=sum(any(p['state']=='closed' and p['start']<=r[0]<p['end'] for p in parts) for r in observations)
+        mature=b+120000<=frozen_now
+        supported=borders is not None and borders[0]<=a and b<=borders[1]
+        lifetime=owner is not None and selected_first<=owner[0]<=card['maturity']
+        if closed:
+            status,reason='covered','calendarClosed'
+            counts['excludedMinutes']+=len(observations);counts['excludedVolume']+=sum(r[5] for r in observations)
+        elif not mature:status,reason='partialTail','unfinishedSourceBucket'
+        elif not supported:status,reason='unknown','unsupportedMinuteBorders'
+        elif not unique or not lifetime:status,reason='unknown','unavailableThenKnownOwner'
+        elif any(p['state']=='closed' for p in parts):status,reason='mixedUnresolved','eligibilityBoundary'
+        else:status,reason='covered','providerRelativeSparse'
+        coverage.append(dict(start=a,end=b,state=status,reason=reason))
+        if observations and unique and not closed:observed_dates.add(owner[0])
+        if observations and status in ('covered','mixedUnresolved') and not closed:
+            volume=sum(r[5] for r in observations);meta.require(volume<=2**63-1,'aggregated contract overflow','volume_overflow')
+            rows.append(dict(timestamp=a,end=b,open=float(observations[0][1]),high=float(max(r[2] for r in observations)),
+                low=float(min(r[3] for r in observations)),close=float(observations[-1][4]),volumeContracts=volume,
+                firstObservedMinuteOffset=(observations[0][0]-a)//60000,lastObservedMinuteOffset=(observations[-1][0]-a)//60000,
+                tradingDate=owner[0],blockStart=owner[1]))
+            counts['quarantinedRows']+=int(status=='mixedUnresolved')
+            meta.require(len(rows)<=managed.MAX_ROWS,'managed row ceiling','resource_limit')
+        elif observations and not closed:
+            prefixes[str(a)]=raw;counts['withheldMinutes']+=len(observations)
+        if observations and (status!='covered' or closed) and boundary:boundary(a,status,raw)
+        # A later notice cannot revise this static then-known assignment silently.
+        if owner is not None and not closed:
+            later=calendar.segments(final,[dict(start=a,end=b,state='covered',reason='traversed')],a,b)
+            signature=lambda spans:[(p['start'],p['end'],p['state'],p['tradingDate'],p['blockStart']) for p in spans]
+            if signature(later)!=signature(parts):counts['contradictedBuckets']+=1
+        delta={key:counts[key]-before[key] for key in COUNT_KEYS.split()}
+        if diagnostics and diagnostics[-1]['counts']==delta:diagnostics[-1]['end']=b
+        else:diagnostics.append(dict(start=a,end=b,counts=delta))
+    while current is not None:
+        counts['overfetchMinutes']+=sum(1 for _ in current[1]);current=next(groups,None)
+    frame=pd.DataFrame(rows,columns=data.COLUMNS)
+    return data.canonical_rows(frame,publish=True),calendar.clipped(coverage,start,end,('state','reason')),counts,prefixes,observed_dates,diagnostics
+
+
+def calendar_facts(value,start,end):
+    value=deepcopy(value)
+    for day in value['dates']:
+        for revision in day['revisions']:
+            for part in revision['components']:part['reason']='eligible' if part['eligible'] else 'closed'
+    context={'calendar':value}
+    relevant={d['tradingDate'] for d in value['dates'] if any(calendar.date_applies(r,start,end) for r in d['revisions'])}
+    clocks=sorted({0,*((r['knownAt'] or 0) for d in value['dates'] for r in d['revisions'])})
+    result=[]
+    for clock in clocks:
+        facts=calendar.projection(calendar.snapshot(context,clock),relevant,start,end,1440)
+        if not result or facts!=result[-1]['dates']:result.append(dict(knownAt=clock,dates=facts))
+    return dict(mode=value['mode'],history=result)
+
+
+def coverage_status(series,frame):
+    parts=calendar.segments(calendar.snapshot({'calendar':series['calendar']},meta.MAX_STAMP),series['coverage'],series['start'],series['end'])
+    complete=all(p['state'] in ('covered','closed') for p in parts) and not series['counts']['contradictedBuckets']
+    return dict(instrumentId=series['instrumentId'],rows=len(frame),coverage='complete' if complete else 'incomplete',diagnostics=series['counts'],
+        unresolved=[dict(start=p['start'],end=p['end'],state=p['state']) for p in parts if p['state'] not in ('covered','closed')])
+
+
+def _producer():
+    from . import READER_MODULES
+    names=(*READER_MODULES,*(f'data_provider.{n}' for n in ('moex_collect','moex_iss','moex_update','moex_publication','moex_data','moex_calendar','moex_manifest')))
+    return {name:hashlib.sha256(Path(import_module(name).__file__).read_bytes()).hexdigest() for name in names}
+
+
+def _fetch_ranges(entry,old):
+    if old is None:return [(entry['start'],entry['end'])]
+    a,b=old['start'],old['end'];ranges=[]
+    if entry['start']<a:ranges.append((entry['start'],min(b,a+7*DAY)))
+    if entry['end']>b:ranges.append((max(a,b-7*DAY),entry['end']))
+    if not ranges:ranges=[(max(a,b-7*DAY),b)]
+    result=[]
+    for x,y in sorted(ranges):
+        if result and x<=result[-1][1]:result[-1]=(result[-1][0],max(result[-1][1],y))
+        else:result.append((x,y))
+    return result
+
+
+def _equivalent_daily(left,right):
+    def values(value):
+        if type(value) is dict and set(value)=={'decimal'}:return Decimal(value['decimal'])
+        if type(value) is dict:return {k:values(v) for k,v in value.items()}
+        return value
+    return values(left)==values(right)
+
+
+def _write_managed(stage, card, context, frame, check):
+    meta.require(len(frame)<=managed.MAX_ROWS,'managed row ceiling','resource_limit')
+    check(max(iss.MIB,int(frame.memory_usage(deep=True).sum())*3))
+    output,members=_write_instrument(stage,dict(card=card,context=context,rows=frame))
+    meta.require(members[output['prices']]['bytes']<=managed.MAX_MEMBER,'managed Parquet byte limit','resource_limit')
+    return output,members
+
+
+def _build_series(root,stage,entry,raw_calendar,local_ids,evidence,client,old,old_entry,daily_policy,check,prior_samples):
+    import pandas as pd
+    ids=[]
+    def receive(role,raw,receipt,details):
+        check(len(raw));ident=evidence.source(role,raw,receipt,details);ids.append(ident);return ident
+    candidate={k:entry[k] for k in ('family','secId','listing','maturity')}
+    document,raw,receipt=client.request('/iss/securities/'+entry['secId']+'.json',{})
+    card=validate_card_response(document,candidate)
+    card_id=receive('card',raw,receipt,dict(secId=entry['secId']))
+    for fact in card['dateEvidence']:fact['source']=card_id+':'+fact['source']
+    document,raw,receipt=client.request(iss.PREFIX+entry['secId']+'/candleborders.json',{})
+    borders=borders_response(document);receive('borders',raw,receipt,dict(secId=entry['secId']))
+    value=_calendar(raw_calendar)
+    for day in value['dates']:
+        for revision in day['revisions']:
+            revision['sourceRefs']=[local_ids[x] for x in revision['sourceRefs']]
+            if revision['dateScope'] is not None:revision['dateScope']['sourceRefs']=[local_ids[x] for x in revision['dateScope']['sourceRefs']]
+    ident=meta.dated_id(card)
+    if old:
+        meta.require(meta.dated_id(old['card'])==ident and calendar_facts(value,old['start'],old['end'])==calendar_facts(old['calendar'],old['start'],old['end']),
+            'material old-calendar history change; use separately authorized new pack','source_conflict')
+    cal_id=receive('calendar',meta.canonical(value),None,dict(instrumentId=ident))
+    fixed_ids=list(ids)
+    frame=data.read_prices(root/old_entry['prices']) if old else data.canonical_rows(pd.DataFrame(columns=data.COLUMNS))
+    coverage=deepcopy(old['coverage']) if old else []
+    acquisitions=deepcopy(old['acquisitions']) if old else []
+    prefixes=deepcopy(old['prefixes']) if old else {}
+    daily=deepcopy(old['dailyRows']) if old else {}
+    diagnostics=deepcopy(old['diagnostics']) if old else []
+    overfetch=old['counts']['overfetchMinutes'] if old else 0
+    changed=old is None or entry['start']!=old['start'] or entry['end']!=old['end']
+    for a,b in _fetch_ranges(entry,old):
+        fetch_ids=list(fixed_ids)
+        page_started=False
+        def page(raw,receipt,minutes):
+            nonlocal page_started
+            check(len(raw))
+            # One bounded scratch stream retains exact bodies until this range is
+            # converted and compared. It is not a permanent minute archive.
+            with meta.safe_path(stage/'pages.bin').open('ab' if page_started else 'xb') as stream:
+                stream.write(len(raw).to_bytes(8,'big'));stream.write(raw)
+            page_started=True
+            fetch_ids.append(receive('candles',raw,receipt,dict(secId=entry['secId'],count=len(minutes),first=minutes[0][0] if minutes else None,last=minutes[-1][0] if minutes else None,valuesSha256=iss.values_digest(minutes))))
+        boundary_count=0
+        def boundary(stamp,state,minutes):
+            nonlocal boundary_count
+            if stamp in prior_samples:
+                previous=prior_samples[stamp]
+                if previous['state'] not in ('unknown','partialTail'):
+                    meta.require(minutes==previous['minutes'],'retained boundary sample changed','source_conflict')
+            if boundary_count<64:
+                fetch_ids.append(receive('boundary',meta.canonical(minutes),None,dict(instrumentId=ident,bucket=stamp,state=state)))
+            boundary_count+=1
+        rebuilt,cov,stats,partial,observed,runs=convert(iss.candles(client,entry['secId'],a,b,page),value,card,a,b,borders,client.frozen_now,
+            prior_prefixes=prefixes,boundary=boundary,check=lambda:client.remaining())
+        prefix_raw=meta.canonical(partial)
+        meta.require(len(prefix_raw)<=16*iss.MIB,'retained prefix payload limit','resource_limit')
+        prefix_id=receive('prefixes',prefix_raw,None,dict(instrumentId=ident,start=a,end=b))
+        fetch_ids.append(prefix_id)
+        if old:
+            old_rows=frame[(frame.timestamp>=a)&(frame.timestamp<b)]
+            closed_spans=[p for p in old['coverage'] if p['state'] in ('covered','mixedUnresolved')]
+            for p in closed_spans:
+                x,y=max(a,p['start']),min(b,p['end'])
+                if x>=y:continue
+                # Closure coverage is independent of advertised minute borders.
+                old_parts=calendar.segments(calendar.snapshot({'calendar':old['calendar']},client.frozen_now),old['coverage'],x,y)
+                if all(q['state']=='closed' for q in old_parts):continue
+                new_parts=calendar.clipped(cov,x,y,('state','reason'))
+                meta.require(new_parts and new_parts[0]['start']==x and new_parts[-1]['end']==y and all(q['state']==p['state'] for q in new_parts),
+                    'old overlap lost source coverage/verifiability','source_conflict')
+                left=old_rows[(old_rows.timestamp>=x)&(old_rows.timestamp<y)].reset_index(drop=True)
+                right=rebuilt[(rebuilt.timestamp>=x)&(rebuilt.timestamp<y)].reset_index(drop=True)
+                meta.require(left.equals(right),'old physical overlap changed/appeared/disappeared','source_conflict')
+            same_rows=old_rows.reset_index(drop=True).equals(rebuilt)
+            same_cov=calendar.clipped(coverage,a,b,('state','reason'))==cov
+            old_runs=[dict(r,start=max(a,r['start']),end=min(b,r['end'])) for r in diagnostics if r['start']<b and a<r['end']]
+            changed|=not (same_rows and same_cov and old_runs==runs)
+        if daily_policy:
+            dates={d['tradingDate'] for d in value['dates'] if any(calendar.date_applies(r,a,b) and calendar.blocks(r) for r in d['revisions'])}
+            def history_page(raw,receipt,rows):fetch_ids.append(receive('history',raw,receipt,dict(secId=entry['secId'])))
+            obtained=iss.history(client,entry['secId'],ASSETS[entry['family']],dates,history_page)
+            for day in dates:
+                new=obtained.get(day)
+                if day in daily and daily[day] is not None:
+                    meta.require(new is not None and _equivalent_daily(new,daily[day]),'retained daily reference changed/disappeared','source_conflict')
+                elif day not in daily or new is not None:
+                    changed|=day not in daily or new!=daily[day];daily[day]=new
+        frame=pd.concat([frame[(frame.timestamp<a)|(frame.timestamp>=b)],rebuilt],ignore_index=True).sort_values('timestamp').reset_index(drop=True)
+        meta.require(len(frame)<=managed.MAX_ROWS,'managed row ceiling','resource_limit')
+        coverage=merge_coverage(coverage,cov,a,b)
+        prefixes={k:v for k,v in prefixes.items() if not a<=int(k)<b};prefixes.update(partial)
+        diagnostics=merge_diagnostics(diagnostics,runs,a,b);overfetch+=stats['overfetchMinutes']
+        acquisitions.append(dict(start=a,end=b,sources=list(dict.fromkeys(fetch_ids)),calendarSource=cal_id,prefixSource=prefix_id,
+            frozenNow=client.frozen_now,coverage=cov,diagnostics=runs,overfetchMinutes=stats['overfetchMinutes']))
+        # Exact ordinary page bodies are scratch, not a permanent minute archive.
+        (stage/'pages.bin').unlink()
+    if old and not changed:return None
+    card['financial']=dict(availability='referenceOnly' if daily_policy and any(v is not None for v in daily.values()) else 'unavailable',
+        references=[managed.STATE+'#'+ident+'/dailyRows'] if daily_policy else [])
+    assurance=dict(kind='providerRelativeReconstructed',provider='MOEX ISS RFUD minutes',requestStart=entry['start'],requestEnd=entry['end'],
+        overlapChecked=True,tailChecked=True,omissionAssumption='providerRelativeSparse',sourceRefs=[a['calendarSource'] for a in acquisitions])
+    meta.require(len(assurance['sourceRefs'])<=128,'retained acquisition limit','resource_limit')
+    context=dict(calendar=value,coverage=coverage,assurance=assurance)
+    output,members=_write_managed(stage,card,context,frame,check)
+    observed_dates=set(frame.tradingDate)
+    for stamp in prefixes:
+        a=int(stamp);parts=calendar.segments(calendar.snapshot({'calendar':value},a+meta.STEP),[],a,a+meta.STEP)
+        observed_dates.update(p['tradingDate'] for p in parts if p['eligible'])
+    reference_complete=not daily_policy or all(daily.get(day) is not None for day in observed_dates)
+    counts=diagnostic_counts(diagnostics,overfetch)
+    result=dict(instrumentId=ident,card=card,calendar=value,start=entry['start'],end=entry['end'],rows=len(frame),coverage=coverage,counts=counts,
+        diagnostics=diagnostics,referenceComplete=reference_complete,dailyHistory=daily_policy,dailyRows=daily,acquisitions=acquisitions,prefixes=prefixes)
+    return output,members,result
+
+
+def _operate(request_path,root,*,initial,transport=None,clock=None,progress=None,_failpoint=None,_client=None):
+    request,entries,local,files=request_file(request_path,root)
+    data.require_pyarrow()  # fail before any acquisition
+    root=meta.safe_path(root)
+    if initial:
+        meta.require(not root.exists(),'initial managed collect requires an absent root','existing_destination')
+        root.mkdir(parents=True,exist_ok=False)
+    with managed.guarded(root) as (root,check):
+        if managed.pending(root):raise PendingError('MOEX transaction or unexplained collector residue')
+        base=None;old_state=None
+        if not initial:base,old_state,_=managed._verify(root,meta.read_json(root/'manifest.json'))
+        old_series={s['instrumentId']:s for s in old_state['instruments']} if old_state else {}
+        prior_samples={}
+        if old_state:
+            records,bodies=managed.read_evidence(root/managed.EVIDENCE)
+            for record in records.values():
+                if record['role']=='boundary':
+                    details=record['details'];sample=json.loads(bodies[record['body']])
+                    samples=prior_samples.setdefault(details['instrumentId'],{})
+                    previous=samples.get(details['bucket'])
+                    if previous and previous['state'] not in ('unknown','partialTail'):
+                        meta.require(previous['minutes']==sample,'conflicting retained boundary facts')
+                    samples[details['bucket']]=dict(state=details['state'],minutes=sample)
+            del records,bodies
+        requested={meta.dated_id(dict(venue='MOEX',engine='futures',market='forts',board='RFUD',**{k:e[k] for k in ('secId','listing','maturity')})):e for e in entries}
+        meta.require(set(old_series)<=set(requested),'cannot drop existing series')
+        policy=request['evidencePolicy']['dailyHistory']
+        if old_state:meta.require(old_state['dailyHistory']==policy,'daily-history policy is frozen')
+        for ident,s in old_series.items():meta.require(requested[ident]['start']<=s['start'] and requested[ident]['end']>=s['end'],'cannot shrink managed history')
+        doc=managed.begin(root,base,check,_failpoint,instrument_ids=sorted(requested),input_hashes=sorted({i['sha256'] for i in files.values()}));stage=root/doc['stage']
+        client=_client or iss.Client(request['transport'],request['limits'],transport=transport,clock=clock,progress=progress)
+        meta.require(client.options==request['transport'] and client.limits==request['limits'],'shared client policy mismatch')
+        def space(extra=0):
+            check();client.remaining();return managed.scratch_check(stage,request['limits']['maxScratchBytes'],extra)
+        evidence=managed.Evidence(stage/managed.EVIDENCE,doc['operation'],prior=root/managed.EVIDENCE if base else None,check=space)
+        try:
+            (stage/'pins').mkdir()
+            for name,info in files.items():
+                space(info['bytes']);source=meta.safe_path(name)
+                meta.require(managed.blob(source)==info,'input changed before staging')
+                target=stage/'pins'/info['sha256']
+                if not target.exists():target.write_bytes(source.read_bytes())
+            local_ids={name:evidence.source('local',(stage/'pins'/files[path]['sha256']).read_bytes(),None,dict(name=name)) for name,path in local.items()}
+            result_entries={e['instrumentId']:e for e in base['instruments']} if base else {}
+            members=dict(base['members']) if base else {};result_series=dict(old_series);changed=False
+            for ident,entry in sorted(requested.items()):
+                raw=(stage/'pins'/files[entry['calendarFile']]['sha256']).read_bytes()
+                output=_build_series(root,stage,entry,raw,local_ids,evidence,client,old_series.get(ident),result_entries.get(ident),policy,space,prior_samples.get(ident,{}))
+                managed._checkpoint(_failpoint,'seriesStaged',check)
+                if output:
+                    written,hashes,series=output;result_entries[ident]=written;members.update(hashes);result_series[ident]=series;changed=True
+            evidence.close()
+            if base and not changed:
+                result=managed._base_valid(root,doc);managed._cleanup(root,doc,check,_failpoint)
+                result.update(noOp=True,acquisition=client.counters());return result
+            state=dict(schema=managed.STATE_SCHEMA,parentGeneration=base['generationId'] if base else None,dailyHistory=policy,
+                instruments=[result_series[i] for i in sorted(result_series)],evidence=dict(path=managed.EVIDENCE,**managed.blob(stage/managed.EVIDENCE)),producer=_producer())
+            raw=meta.canonical(state);meta.require(len(raw)<=meta.MAX_JSON,'collection state limit','resource_limit');space(len(raw)*2)
+            write_text_atomic(stage/managed.STATE,raw.decode())
+            binding=f'{managed.STATE_SCHEMA}:{len(raw)}:{hashlib.sha256(raw).hexdigest()}'
+            manifest=dict(schema=meta.SCHEMA,market='moexFutures',baseTimeframeMinutes=5,provenance=[binding],
+                instruments=[result_entries[i] for i in sorted(result_entries)],members=members)
+            manifest['generationId']=meta.digest(manifest)
+            result=managed.finish(root,doc,manifest,space,limit=request['limits']['maxScratchBytes'],callback=_failpoint)
+            result['acquisition']=client.counters();return result
+        finally:
+            failure=sys.exception()
+            evidence.close(validate=False)
+            if stage.exists():
+                # Attempt logs are owned diagnostics, never target-generation semantics.
+                raw=meta.canonical(client.receipts)
+                if len(raw)<=meta.MAX_JSON:
+                    try:
+                        managed.scratch_check(stage,request['limits']['maxScratchBytes'],len(raw)*2)
+                        write_text_atomic(stage/'attempts.json',raw.decode())
+                    except Exception as diagnostic_error:
+                        if failure is None:raise
+                        failure.add_note('Attempt log could not be retained within the scratch budget: '+str(diagnostic_error))
+
+
+def collect(request,root,*,transport=None,clock=None,progress=None,_failpoint=None,_client=None):
+    return _operate(request,root,initial=True,transport=transport,clock=clock,progress=progress,_failpoint=_failpoint,_client=_client)
+
+
+def update(request,root,*,transport=None,clock=None,progress=None,_failpoint=None,_client=None):
+    return _operate(request,root,initial=False,transport=transport,clock=clock,progress=progress,_failpoint=_failpoint,_client=_client)
+
+
+def catalogue(request_path,root,*,transport=None,clock=None,progress=None):
+    request,entries,_,_=request_file(request_path,root,catalogue=True)
+    root=meta.safe_path(root);meta.require(not root.exists(),'catalogue output must be absent','existing_destination')
+    root.mkdir(parents=True)
+    with managed.guarded(root) as (root,check):
+        return _catalogue(root,request,entries,transport,clock,progress,check)
+
+
+def _catalogue(root,request,entries,transport,clock,progress,check):
+    client=iss.Client(request['transport'],request['limits'],transport=transport,clock=clock,progress=progress)
+    output=[]
+    for candidate in entries:
+        check();client.remaining()
+        document,raw,receipt=client.request('/iss/securities/'+candidate['secId']+'.json',{})
+        try:
+            card=validate_card_response(document,candidate)
+            border_doc,border_raw,border_receipt=client.request(iss.PREFIX+candidate['secId']+'/candleborders.json',{})
+            borders=borders_response(border_doc)
+            output.append(dict(candidate=candidate,status='supported' if borders else 'unavailable',card=card,borders=borders,receipts=[receipt,border_receipt]))
+        except DataError as exc:
+            if exc.error_code not in ('source_unavailable','source_conflict'):raise
+            output.append(dict(candidate=candidate,status='unavailable' if exc.error_code=='source_unavailable' else 'conflict',error=str(exc),receipts=[receipt]))
+    result=dict(schema='moex.catalogue.v1',candidates=output,integrity='verified',coverage='complete' if all(x['status']=='supported' for x in output) else 'incomplete',
+        references='unrequested',noOp=False,acquisition=client.counters())
+    managed.scratch_check(root,request['limits']['maxScratchBytes'],len(meta.canonical(result))*2)
+    check();write_text_atomic(root/'catalogue.json',meta.canonical(result).decode());return result

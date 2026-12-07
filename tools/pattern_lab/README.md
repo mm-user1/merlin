@@ -366,8 +366,16 @@ retain admissible 5m observations but cannot claim full daily completion or an u
 session anchor. Current base and historical diagnostic releases use distinct cutoffs
 with the same classification rules; selected trading-date bounds do not certify
 intraday expiry or execution. Crypto's ordinary unknown metadata keys remain preserved.
-Current Pattern Lab studies/accounts still refuse that market. No MOEX collector,
-execution, study integration or populated production root is implied.
+Current Pattern Lab studies/accounts still refuse that market. Explicit MOEX
+collection uses `python -B -m tools.pattern_lab moex-data` with catalogue, collect,
+update, verify, recover and abort subcommands; see the [shared provider's closed
+requests, evidence, limits and recovery contract](../../src/data_provider/README.md#explicit-moex-iss-collection-and-recovery).
+Acquisition requires pinned calendars/evidence and explicit UTC ranges; it never
+runs during reads/imports. Initial collect requires an absent root; update requires
+the complete desired roster of a verified managed pack. JSON separates integrity,
+coverage, requested references and no-op; an incomplete no-op exits 1. Ordinary
+price/context verification differs from full managed `moex-data verify`.
+No financial execution, study integration or populated production root is implied.
 
 ## Parquet schema v1
 

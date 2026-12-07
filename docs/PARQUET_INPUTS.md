@@ -341,7 +341,13 @@ Merlin and Strategy Lab execution/preparation continue to reject it with
 Reserved MOEX signatures are rejected individually, while ordinary crypto extension
 metadata retains its historical behavior. Dated lifetime checks use selected inclusive
 trading dates, not a certified intraday execution/expiry clock.
-No live MOEX collector or production history is supplied by this foundation.
+Explicit public ISS collection is available through Pattern Lab `moex-data` with
+pinned calendar/evidence requests; see the [managed provider contract](../src/data_provider/README.md#explicit-moex-iss-collection-and-recovery).
+It supplies no production history or consumer execution support automatically.
+Managed `collection.json` and its bound evidence stream add source verification
+without changing v2 price/context schemas. Pending MOEX journal/temporary/stage
+residue blocks reads until explicit offline recovery/abort; ordinary fixture packs
+cannot be silently adopted as collector-managed data.
 
 The [shared provider](../src/data_provider/README.md) and
 [pack contract](../tools/pattern_lab/README.md#pack-layout) own the existing format:

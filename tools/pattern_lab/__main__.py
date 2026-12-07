@@ -105,6 +105,8 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     commands = parser.add_subparsers(dest="command", required=True, metavar="command")
+    from .moex_commands import register
+    register(commands)
 
     collector = commands.add_parser(
         "collect",
@@ -437,6 +439,9 @@ def _extension_roots(values):
 
 
 def _run(args: argparse.Namespace) -> int:
+    if args.command == 'moex-data':
+        from .moex_commands import run
+        return run(args)
     if args.command == "freeze-candidate":
         from .candidate import freeze_candidate
         result = freeze_candidate(study_root=args.study_root, analysis_root=args.analysis_root,

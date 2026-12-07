@@ -302,6 +302,7 @@ def evaluate(rows, context, *, start, end, warmupStart, timeframeMinutes, strict
     relevant.update(rows["tradingDate"].tolist())
     clocks = sorted({0, *(r["knownAt"] or 0 for d in days for r in known_revisions(d,end))})
     emitted, released, history, exclusions, errors = [], [], [], set(), set()
+    released_set = set()
     stamps = rows["timestamp"].to_numpy()
     final_state = final_evidence = final_status = None
     previous = None
@@ -316,6 +317,10 @@ def evaluate(rows, context, *, start, end, warmupStart, timeframeMinutes, strict
         next_clock = clocks[i+1] if i+1 < len(clocks) else end+1
         defs, local_exclusions = candidates(state,timeframe,warmupStart,end)
         definitions = set(defs)
+        # A single snapshot with disjoint candidate envelopes cannot replace an
+        # earlier release. Keep the general cross-date/revision fallback otherwise.
+        ordered_defs = sorted(defs,key=lambda c:(max(c[2],clock),c[0],c[1]))
+        ordered_nonoverlap = len(clocks) == 1 and all(a[2] <= b[1] for a,b in zip(ordered_defs,ordered_defs[1:]))
         evidence_starts = [p["start"] for p in evidence]
 
         def inputs(candidate):
@@ -342,10 +347,10 @@ def evaluate(rows, context, *, start, end, warmupStart, timeframeMinutes, strict
             reasons,_ = inputs(old)
             if old not in definitions or reasons:
                 errors.add("calendarRevisionConflict")
-        for candidate in sorted(defs,key=lambda c:(max(c[2],clock),c[0],c[1])):
+        for candidate in ordered_defs:
             day,a,b,spans = candidate
             release = max(b,clock)
-            if candidate in released or release >= next_clock or release > end:
+            if candidate in released_set or release >= next_clock or release > end:
                 continue
             if a < warmupStart or b > end:
                 exclusions.add("incompleteInputs")
@@ -360,7 +365,7 @@ def evaluate(rows, context, *, start, end, warmupStart, timeframeMinutes, strict
                 continue
             if not indices:
                 continue
-            if any(overlaps(spans,old[3]) or timeframe == 1440 and day == old[0] for old in released):
+            if not ordered_nonoverlap and any(overlaps(spans,old[3]) or timeframe == 1440 and day == old[0] for old in released):
                 exclusions.add("overlappingReplacement")
                 continue
             selected = rows.iloc[indices]
@@ -370,6 +375,7 @@ def evaluate(rows, context, *, start, end, warmupStart, timeframeMinutes, strict
                                 open=float(selected.iloc[0]["open"]),high=float(selected["high"].max()),
                                 low=float(selected["low"].min()),close=float(selected.iloc[-1]["close"]),volumeContracts=volume))
             released.append(candidate)
+            released_set.add(candidate)
         # Only the final applicable state supplies current-base readiness. A
         # temporary pre-release withdrawal alone is not a permanent error.
         final_state,final_evidence,final_status = state,evidence,statuses
@@ -382,6 +388,7 @@ def evaluate(rows, context, *, start, end, warmupStart, timeframeMinutes, strict
             errors.add("calendar_reference_unavailable")
     errors.update(s for s in final_status if s in ("coverage_unavailable","calendar_reference_unavailable"))
     dropped = 0
+    canonical_tails = []
     for day in sorted(relevant):
         revision = final_state.get(day)
         if timeframe == 1440:
@@ -395,8 +402,18 @@ def evaluate(rows, context, *, start, end, warmupStart, timeframeMinutes, strict
                     exclusions.add("notYetReleased")
         elif revision:
             step = timeframe*60_000
-            dropped += sum(max(0,min(r["end"],end)-max(r["start"]+(r["end"]-r["start"])//step*step,warmupStart))
-                           for r in runs(revision) if r["established"] and (timeframe != 5 or r["start"] % STEP == 0))
+            tails = [(max(r["start"]+(r["end"]-r["start"])//step*step,warmupStart), min(r["end"],end))
+                     for r in runs(revision) if r["established"] and (timeframe != 5 or r["start"] % STEP == 0)]
+            if timeframe == 5:
+                canonical_tails.extend((a,b) for a,b in tails if a < b)
+            else:
+                dropped += sum(max(0,b-a) for a,b in tails)
+    # Conflicting date owners may describe the same canonical tail. Measure its
+    # union, retaining ownership refusal and the full diagnostic interval list.
+    through = 0
+    for a,b in sorted(canonical_tails):
+        dropped += max(0,b-max(a,through))
+        through = max(through,b)
     # Merge by ownership/coverage, ignoring reason labels only for this counter.
     covered = []
     for p in final_evidence:
