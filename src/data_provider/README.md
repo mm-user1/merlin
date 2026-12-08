@@ -335,7 +335,7 @@ source SECIDs, including different listing aliases, are refused.
 Bounds are explicit, half-open, 5m-aligned UTC `YYYY-MM-DDTHH:MM:SSZ`. There is no
 latest/history/warmup default. Calendar files contain the existing v2 `calendar`
 object. `evidencePolicy` has exactly `omissionAssumption: "providerRelativeSparse"`,
-boolean `dailyHistory`, and `calendarEvidence`, a list of `{id,path,sha256}`.
+boolean `dailyHistory`, and `calendarEvidence`, a nonempty list of `{id,path,sha256}`.
 Every phase and declared scope source reference must resolve uniquely to supplied
 bytes. Paths resolve beside the request; links/reparse ancestors and aliases into
 the data root are refused. IDs are nonempty and at most 256 characters. SHA-256
@@ -377,7 +377,7 @@ at least two minutes before frozen acquisition time.
 Minute volume is parsed from exact decimal tokens and summed with wide integers,
 then checked for int64 overflow on stored rows. Sparse opens, zero-volume observed
 minutes and first/last offsets survive. An empty eligible bucket creates no row.
-Ownership is determined from all notices known by bucket end; a later owner never
+Ownership uses notices known by `min(bucketEnd, acquisitionFrozenNow)`; a later owner never
 turns withheld observations into covered-empty. Off-grid mixed phases retain the
 whole aggregate as quarantined `mixedUnresolved`, including ineligible minutes.
 Entirely closed observations are excluded with counts/volume; unknown/unfinished
@@ -394,7 +394,7 @@ there are no invented publication clocks or financial execution guarantees.
 
 Managed packs retain the v2 layout and add `collection.json` plus
 `collection-evidence.jsonl.gz`. One canonical manifest provenance string
-`moex.collection.v1:<byte-length>:<sha256>` binds state; state binds exact evidence
+`moex.collection.v2:<byte-length>:<sha256>` binds state; state binds exact evidence
 bytes. State contains only the parent generation, never its own/target hash.
 Producer source hashes cover the MOEX helpers and reused reader dependencies
 separately from unchanged legacy `READER_MODULES`. Fixture packs have no collector
@@ -403,7 +403,7 @@ checks prices/context; `moex-data verify` additionally checks managed relationsh
 
 Closed internal key sets are maintained in `moex_update.py` (`SERIES_KEYS`,
 `ACQUISITION_KEYS`, `SOURCE_KEYS`) and enforced by the offline verifier. The state
-schema is `moex.collection.v1`; JSONL record types are body/chunk/source. Embedded
+schema is `moex.collection.v2`; JSONL record types are body/chunk/source. Embedded
 card/border/daily/local/calendar/prefix payloads use hash-deduplicated consecutive
 <=64 KiB binary chunks, while distinct retrievals remain distinct source facts.
 Ordinary candle pages retain exact query/offset/time/status/length/hash/count/range
@@ -436,8 +436,9 @@ exact planned instrument/pin paths and base/target bindings. Any canonical/reser
 temporary journal or unexplained collector stage blocks public shallow/full reads
 and updates. Empty/lock-only roots or partial first temporaries prove no ownership:
 preserve them and use a fresh absent destination. Only explicit recover/abort may
-admit a fully validated first temporary. Canonical staging dominates a valid
-same-operation phase-change temporary. Malformed/conflicting residue is preserved.
+admit a fully validated first staging temporary, with intact base and existing lock.
+Phase revisions use `phase.json` inside the owned stage; the root temporary is only
+for initial ownership. Malformed/conflicting residue is preserved.
 
 Staging failures leave authoritative base bytes unchanged. Abort validates the old
 base, removes only enumerated owned stage files, and clears journal last. Applying
@@ -449,3 +450,64 @@ recovery. Installed target bytes suffice after moved sources or partial/complete
 stage removal. Success receipts are deterministic per operation; retries do not
 rewrite them. Root and lock are never replaced/deleted. Unrelated files remain.
 This certifies cooperative process-interruption recovery, not hardware power loss.
+
+Corrected managed verification/update/recovery/abort explicitly refuse old or unknown
+collector/journal formats with `unsupported_format` before mutation or missing-lock
+creation. Idle historical market-pack v2 prices/context remain ordinarily readable;
+that inspection does not certify corrected managed relationships. No migration occurs.
+
+The `moex.update.v2` journal has one applying commit point, also for no-op. Before
+that point, the complete `moex.success.v2` receipt and phase revision are staged and
+bound, and all target/completion sources and destinations are checked. After it,
+offline recovery must roll forward without another deadline, network call or receipt
+allocation. Applying abort returns exit 4 / `pending_update`. No-op retains every
+authoritative pack byte and adds its own receipt, even with a different allowed policy.
+Historical receipts consume disk and are not deleted automatically.
+
+Every acquisition links to an operation and its normalized transport/limits/omission
+policy. State and completion retain all issued attempts, including failed attempts
+before success, retry outcomes and operation-scoped counters. A shared client keeps
+the outer cap while each operation records its own interval and byte deltas. Catalogue
+embeds the same record without a market journal. Records use actual canonical JSON
+bytes, at most 16 MiB; errors have at most 1,024 characters and explicit truncation.
+An oversized required record refuses completion while staging. Failure diagnostics
+are retained when budget permits; otherwise the exception explains their omission.
+
+Scratch is logical file bytes for current staged files plus root ownership records.
+Pre-write accounting includes eight-byte page framing, gzip headers/trailers, Parquet
+footers, context temporaries and coexistence of completion/phase records. A managed-only
+capped output feeds the existing member serializer; fixture output is unchanged.
+Direct file stat is used because Windows directory enumeration can lag open writes.
+This cap does not measure filesystem allocation units or old completed receipts.
+
+Real transport uses one isolated, no-site, short-lived stdlib resolver per operation,
+supervised through the actual base-Python handle. Its output is drained while running,
+limited to 64 KiB and 32 validated numeric endpoints, then the child is reaped.
+Numeric sockets connect directly without a second lookup; original Host, HTTPS SNI
+and default certificate validation remain. Deadline cancellation reserves shutdown
+time, but OS scheduling/reaping is not hard real-time. Offline tests measure a small
+shutdown tolerance; they do not prove live connectivity. The helper is producer-only.
+
+Full verification reconciles exact retained samples with physical OHLC/contracts,
+offsets and then-known ownership, including older complete samples after later
+hash-only traversals. Only acquisition-referenced source IDs confer sample authority.
+Saved prefixes constrain ordered observations through their last timestamp; only
+later observations may append. Numeric decimal spelling is immaterial, while booleans,
+strings and null remain distinct. Unsampled closed counts/volume and other observed
+counts are still checked per bucket on recheck. Hash-only pages cannot prove all
+discarded interior values offline. The managed assurance tuple is exact: provider
+`MOEX ISS RFUD minutes`, kind `providerRelativeReconstructed`, omission
+`providerRelativeSparse`, with overlap and tail checks true.
+
+Calendar contradictions examine every relevant notice clock through acquisition,
+including withdrawal followed by restoration, grouping simultaneous notices and
+ignoring label-only splits. Public completeness follows retained coverage and these
+contradiction bits, not a projection using future notices. Untouched ranges retain
+their last acquisition cutoff. Unknown time cannot become certified closed by hindsight.
+
+Any non-null `error` or `errors` ISS envelope member refuses even an otherwise valid
+table. Null no-error markers and legitimate sibling tables remain accepted; this is
+not detection of every hypothetical upstream error. Daily live/embedded parsing shares
+strict identity/cursor and finite numeric RFUD-column validation. Unknown columns
+retain only typed scalars. Numeric 1 equals 1.0, but not true or string "1"; absent
+columns differ from null. CLOSE and SETTLEPRICE retain their separate meanings.

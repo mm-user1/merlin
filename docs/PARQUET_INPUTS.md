@@ -348,6 +348,11 @@ Managed `collection.json` and its bound evidence stream add source verification
 without changing v2 price/context schemas. Pending MOEX journal/temporary/stage
 residue blocks reads until explicit offline recovery/abort; ordinary fixture packs
 cannot be silently adopted as collector-managed data.
+Corrected managed state/journal/completion use `moex.collection.v2`, `moex.update.v2`
+and `moex.success.v2`. Old managed versions explicitly refuse corrective managed
+operations; idle old market-pack v2 prices/context remain ordinarily inspectable.
+No-op preserves authoritative bytes and adds an operation receipt. Applying recovery
+uses prepared bytes only; aborting that phase returns `pending_update` / exit 4.
 
 The [shared provider](../src/data_provider/README.md) and
 [pack contract](../tools/pattern_lab/README.md#pack-layout) own the existing format:

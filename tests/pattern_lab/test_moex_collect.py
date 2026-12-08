@@ -23,7 +23,13 @@ def test_initial_and_exact_noop(tmp_path):
     before={p.relative_to(root).as_posix():p.read_bytes() for p in root.rglob('*') if p.is_file()}
     result=collect.update(req,root,transport=Transport(),clock=Clock())
     assert result['noOp'] and result['generationId']==managed.verify(root)['generationId']
-    assert before=={p.relative_to(root).as_posix():p.read_bytes() for p in root.rglob('*') if p.is_file()}
+    after={p.relative_to(root).as_posix():p.read_bytes() for p in root.rglob('*') if p.is_file()}
+    assert all(after[name]==raw for name,raw in before.items())
+    added=set(after)-set(before)
+    assert len(added)==1 and next(iter(added)).startswith('.moex-success-')
+    receipt=json.loads(after[next(iter(added))])
+    assert receipt['schema']=='moex.success.v2' and receipt['noOp']
+    managed.validate_operation(receipt['record'],receipt['operation'])
 
 
 @pytest.mark.parametrize('bad',['schema','family','case','alias','shrink','zeroHash','duplicateEvidence','missingPhaseSource','badVolume','retreatingBorders','missingMinute','changedMinute','dailyConflict'])
@@ -96,7 +102,7 @@ def test_unfinished_prefix_improves_but_changes_refused(tmp_path):
     collect.collect(req,root,transport=Transport([minute(T),minute(T+60000)]),clock=Clock(T+120000))
     assert state(root)['rows']==0 and state(root)['counts']['withheldMinutes']==2
     before=authoritative(root)
-    with pytest.raises(DataError,match='prefix changed'):
+    with pytest.raises(DataError,match='ordered minute facts changed'):
         collect.update(req,root,transport=Transport([minute(T,2),minute(T+60000),minute(T+120000)]),clock=Clock())
     assert before==authoritative(root);managed.abort(root)
     result=collect.update(req,root,transport=Transport([minute(T),minute(T+60000),minute(T+120000)]),clock=Clock())

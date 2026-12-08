@@ -5,6 +5,7 @@ import base64
 from contextlib import contextmanager
 import gzip
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,7 @@ from urllib.parse import urlsplit, parse_qs
 from . import moex_manifest as meta
 from . import moex_calendar as calendar
 from . import moex_data as data
-from .errors import PendingError
+from .errors import PendingError,DataError
 from .manifest import file_sha256, write_text_atomic, fsync_path, fsync_directory
 from .pack_lock import pack_guard
 
@@ -28,10 +29,13 @@ STATE='collection.json'
 EVIDENCE='collection-evidence.jsonl.gz'
 JOURNAL='.moex-update.json'
 TEMP='..moex-update.json.tmp'
-STATE_SCHEMA='moex.collection.v1'
+STATE_SCHEMA='moex.collection.v2'
+JOURNAL_SCHEMA='moex.update.v2'
+COMPLETION='completion.json'
+PHASE='phase.json'
 SERIES_KEYS='instrumentId card calendar start end rows coverage counts diagnostics referenceComplete dailyHistory dailyRows acquisitions prefixes'
 SOURCE_KEYS='type id role body receipt details'
-ACQUISITION_KEYS='start end sources calendarSource prefixSource frozenNow coverage diagnostics overfetchMinutes'
+ACQUISITION_KEYS='start end sources calendarSource prefixSource frozenNow coverage diagnostics overfetchMinutes operation policy'
 
 
 def blob(path):
@@ -55,7 +59,7 @@ def precheck(root):
     for name in ('.pack-lock',STATE,EVIDENCE,'manifest.json',JOURNAL,TEMP,'.moex-incomplete.json',
                  '.'+STATE+'.tmp','.manifest.json.tmp','prices','context'):
         meta.safe_path(root/name)
-    for pattern in ('.moex-stage-*','.moex-success-*','..moex-success-*'):
+    for pattern in ('.moex-stage-*',):
         for path in root.glob(pattern):meta.safe_path(path)
     return root
 
@@ -67,14 +71,36 @@ def pending(root):
 @contextmanager
 def guarded(root):
     root=precheck(root)
+    format_admission(root)
+    if pending(root):meta.require((root/'.pack-lock').is_file(),'pending ownership lock is missing','generation_changed')
     with pack_guard(root) as guard:
         precheck(root)
+        format_admission(root)
         fixed=identities(root)
         def check():
             guard.verify_root_unchanged();precheck(root)
             meta.require(identities(root)==fixed,'managed root/lock identity changed','generation_changed')
         yield root,check
         check()
+
+
+def format_admission(root):
+    for name in (JOURNAL,TEMP):
+        if (root/name).is_file():
+            try:value=meta.read_json(root/name)
+            except DataError:
+                # Unknown/partial bytes remain a barrier. They confer no authority;
+                # explicit recover/abort still perform the strict journal parser.
+                continue
+            if type(value) is dict and type(value.get('schema')) is str:
+                meta.require(value['schema']==JOURNAL_SCHEMA,'unsupported managed journal format; preserve original artifacts','unsupported_format')
+    if (root/STATE).is_file():
+        value=meta.read_json(root/STATE)
+        if type(value) is dict and type(value.get('schema')) is str:
+            meta.require(value['schema']==STATE_SCHEMA,'unsupported managed collection format; preserve archive; collect a new v2 pack','unsupported_format')
+    if (root/'manifest.json').is_file():
+        value=meta.read_json(root/'manifest.json')
+        if any(isinstance(r,str) and r.startswith('moex.collection.') for r in value.get('provenance',[])):state_binding(value)
 
 
 def scratch_check(stage, limit, extra=0):
@@ -87,14 +113,77 @@ def scratch_check(stage, limit, extra=0):
         while directories:
             with os.scandir(directories.pop()) as entries:
                 for entry in entries:
-                    info=entry.stat(follow_symlinks=False)
+                    # Windows directory enumeration can retain size 0 while a
+                    # flushed open file has grown. Query the actual file metadata.
+                    info=os.stat(entry.path,follow_symlinks=False)
                     meta.require(not stat.S_ISLNK(info.st_mode) and not (getattr(info,'st_file_attributes',0)&0x400),'linked scratch entry','unsafe_path')
                     if stat.S_ISDIR(info.st_mode):directories.append(Path(entry.path))
                     elif stat.S_ISREG(info.st_mode):used+=info.st_size
                     else:meta.fail('nonregular scratch entry','unsafe_path')
+    if stage.name.startswith('.moex-stage-'):
+        for name in (JOURNAL,TEMP):
+            path=meta.safe_path(stage.parent/name)
+            if path.exists():used+=path.stat().st_size
     meta.require(used+extra<=limit,'managed scratch limit','resource_limit')
     meta.require(shutil.disk_usage(stage.parent).free>=max(10*1024**3,extra+64*MIB),'insufficient free disk reserve','resource_limit')
     return used
+
+
+class CappedOutput(io.BufferedIOBase):
+    """MOEX-private logical-byte admission at each actual serializer write."""
+    def __init__(self,path,check,maximum=None):
+        self.path=path;self.check=check;self.maximum=maximum;self.raw=meta.safe_path(path).open('xb')
+    def writable(self):return True
+    def tell(self):return self.raw.tell()
+    def write(self,raw):
+        self.check(len(raw))
+        if self.maximum is not None:meta.require(self.tell()+len(raw)<=self.maximum,'managed serialized byte limit','resource_limit')
+        result=self.raw.write(raw);self.raw.flush();return result
+    def flush(self):
+        if not self.raw.closed:self.raw.flush()
+    def close(self):
+        if not self.closed:
+            try:super().close()
+            finally:self.raw.close()
+
+
+def validate_policy(policy):
+    from . import moex_iss as iss
+    meta.closed(policy,'transport limits omissionAssumption','acquisition policy')
+    iss.options(policy['transport'],policy['limits'])
+    meta.require(policy['omissionAssumption']=='providerRelativeSparse','managed omission policy')
+
+
+def validate_operation(record,opid):
+    from . import moex_iss as iss
+    meta.closed(record,'operation policy attemptStart attemptEnd attempts counters','operation record')
+    meta.require(record['operation']==opid and re.fullmatch('[0-9a-f]{32}',opid),'operation identity')
+    validate_policy(record['policy']);limits=record['policy']['limits']
+    records=meta.sequence(record['attempts'],'operation attempts',15000)
+    meta.integer(record['attemptStart'],'attempt start',0,15000);meta.integer(record['attemptEnd'],'attempt end',0,15000)
+    meta.require([r['attempt'] for r in records]==list(range(record['attemptStart']+1,record['attemptEnd']+1)),'operation attempt interval')
+    for r in records:
+        meta.closed(r,'url path query attempt retrievedAt status wireBytes decodedBytes sha256 error retry errorTruncated','attempt')
+        meta.require(urlsplit(r['url']).scheme==record['policy']['transport']['scheme'] and urlsplit(r['url']).netloc=='iss.moex.com','attempt transport')
+        meta.require(r['retry'] in ('succeeded','retry','failed') and type(r['errorTruncated']) is bool,'attempt outcome')
+        meta.require(r['error'] is None or type(r['error']) is str and len(r['error'])<=1024,'attempt error text')
+        for key in ('wireBytes','decodedBytes'):meta.integer(r[key],key,0,limits['maxResponseBytes'])
+        meta.integer(r['attempt'],'attempt',1,15000)
+        url=urlsplit(r['url'])
+        meta.require(type(r['path']) is str and url.path==r['path'] and not url.fragment and type(r['query']) is dict and
+            all(type(k) is str and type(v) in (str,int) for k,v in r['query'].items()) and
+            parse_qs(url.query,strict_parsing=True)=={k:[str(v)] for k,v in r['query'].items()},'attempt exact endpoint/query')
+        if r['retry']=='succeeded':
+            meta.require(r['status']==200 and r['error'] is None and type(r['sha256']) is str and re.fullmatch('[0-9a-f]{64}',r['sha256']),'successful attempt outcome')
+        meta.require(r['status'] is None or type(r['status']) is int and 100<=r['status']<=599,'attempt status')
+        meta.integer(r['retrievedAt'],'retrieval clock')
+    c=record['counters'];meta.closed(c,'attempts wireBytes decodedBytes elapsedSeconds frozenNow','operation counters')
+    meta.require(c['attempts']==len(records)<=limits['maxRequests'],'attempt count')
+    for key in ('wireBytes','decodedBytes'):
+        meta.require(c[key]==sum(r[key] for r in records)<=limits['maxTotalResponseBytes'],'attempt byte counters')
+    meta.require(type(c['elapsedSeconds']) in (int,float) and 0<=c['elapsedSeconds']<=limits['maxElapsedSeconds'],'operation elapsed limit')
+    meta.integer(c['frozenNow'],'operation frozen time')
+    meta.require(len(meta.canonical(record))<=meta.MAX_JSON,'operation record byte limit','resource_limit')
 
 
 def evidence_lines(path):
@@ -115,18 +204,24 @@ class Evidence:
     """One deterministic bounded stream; body dedup never deduplicates source facts."""
     def __init__(self,path,opid,*,prior=None,check=lambda extra=0:None):
         self.path=path;self.opid=opid;self.check=check;self.count=0;self.decoded=0;self.ids=set();self.bodies=set();self.number=0
-        self.raw=path.open('xb');self.stream=gzip.GzipFile(filename='',mode='wb',fileobj=self.raw,mtime=0)
-        if prior:
-            for record in evidence_lines(prior):
-                self.write(record)
-                if record['type']=='source':self.ids.add(record['id'])
-                if record['type']=='body':self.bodies.add(record['sha256'])
+        self.raw=CappedOutput(path,check,32*MIB);self.stream=None
+        try:
+            self.stream=gzip.GzipFile(filename='',mode='wb',fileobj=self.raw,mtime=0)
+            if prior:
+                for record in evidence_lines(prior):
+                    self.write(record)
+                    if record['type']=='source':self.ids.add(record['id'])
+                    if record['type']=='body':self.bodies.add(record['sha256'])
+        except BaseException as exc:
+            try:self.close(validate=False)
+            except Exception as closing:exc.add_note('Evidence close refused: '+str(closing))
+            finally:self.raw.close()
+            raise
 
     def write(self,record):
         raw=meta.canonical(record)+b'\n'
         self.count+=1;self.decoded+=len(raw)
         meta.require(len(raw)<=256*1024 and self.count<=250000 and self.decoded<=128*MIB,'evidence record budget','resource_limit')
-        self.check(len(raw))
         self.stream.write(raw)
         self.stream.flush()
         meta.require(self.raw.tell()<=32*MIB,'compressed evidence budget','resource_limit')
@@ -145,7 +240,9 @@ class Evidence:
 
     def close(self,*,validate=True):
         if self.stream is not None:
-            self.stream.close();self.raw.close();self.stream=None
+            stream=self.stream;self.stream=None
+            try:stream.close()
+            finally:self.raw.close()
             fsync_path(self.path)
             if validate:self.check()
 
@@ -186,7 +283,7 @@ def read_evidence(path):
             receipt=record['receipt']
             if record['role'] in ('local','calendar','boundary','prefixes'):meta.require(receipt is None,'local source is not a retrieval')
             else:
-                meta.closed(receipt,'url path query attempt retrievedAt status wireBytes decodedBytes sha256 error','retrieval')
+                meta.closed(receipt,'url path query attempt retrievedAt status wireBytes decodedBytes sha256 error retry errorTruncated','retrieval')
                 meta.require(receipt['status']==200 and receipt['error'] is None and receipt['attempt']>=1,'successful source receipt required')
                 meta.require(type(receipt['sha256']) is str and re.fullmatch('[0-9a-f]{64}',receipt['sha256']),'receipt digest')
                 for key in ('wireBytes','decodedBytes'):meta.integer(receipt[key],key,0,8*MIB)
@@ -268,9 +365,10 @@ def _prefixes(value,start,end):
 
 
 def state_binding(manifest):
-    refs=[r for r in manifest['provenance'] if r.startswith(STATE_SCHEMA)]
+    refs=[r for r in manifest['provenance'] if r.startswith('moex.collection.')]
     meta.require(len(refs)==1,'exactly one collector binding required','unmanaged_moex')
-    match=re.fullmatch(r'moex\.collection\.v1:([1-9][0-9]*):([0-9a-f]{64})',refs[0])
+    meta.require(refs[0].split(':')[0]==STATE_SCHEMA,'unsupported managed collection format; preserve this archive and create a new v2 managed pack','unsupported_format')
+    match=re.fullmatch(r'moex\.collection\.v2:([1-9][0-9]*):([0-9a-f]{64})',refs[0])
     meta.require(match is not None,'noncanonical collector binding')
     return dict(bytes=int(match[1]),sha256=match[2])
 
@@ -285,7 +383,7 @@ def _verify(root, manifest, resolve=None):
         return path
     state_path=checked(STATE,state_binding(manifest));state=meta.read_json(state_path)
     meta.require(state_path.read_bytes()==meta.canonical(state),'noncanonical collection state')
-    meta.closed(state,'schema parentGeneration dailyHistory instruments evidence producer','collection state')
+    meta.closed(state,'schema parentGeneration dailyHistory instruments evidence producer operations','collection state')
     meta.require(state['schema']==STATE_SCHEMA and type(state['dailyHistory']) is bool,'collection schema/policy')
     meta.require(state['parentGeneration'] is None or re.fullmatch('[0-9a-f]{64}',state['parentGeneration']),'parent generation')
     meta.closed(state['evidence'],'path bytes sha256','evidence binding')
@@ -295,10 +393,12 @@ def _verify(root, manifest, resolve=None):
     meta.require(type(series) is list and 0<len(series)<=128 and [s['instrumentId'] for s in series]==sorted(e['instrumentId'] for e in manifest['instruments']),'state/manifest roster')
     entries={e['instrumentId']:e for e in manifest['instruments']}
     from .moex_collect import (validate_card_response, calendar_sources, coverage_status, calendar_facts, merge_coverage,
-        merge_diagnostics, diagnostic_counts, COUNT_KEYS, borders_response, ASSETS, _equivalent_daily, convert)
+        merge_diagnostics, diagnostic_counts, COUNT_KEYS, borders_response, ASSETS, _equivalent_daily, convert, minute_values, preserve_sample, historical_overlap)
     from . import moex_iss as iss
     from .moex_iss import parse_json
     statuses=[]
+    meta.require(type(state['operations']) is dict and 0<len(state['operations'])<=16384,'operation records')
+    for opid,record in state['operations'].items():validate_operation(record,opid)
     for s in series:
         meta.closed(s,SERIES_KEYS,'managed series');entry=entries[s['instrumentId']]
         meta.require(s['card']==entry['card'] and s['dailyHistory']==state['dailyHistory'],'managed card/policy')
@@ -309,11 +409,16 @@ def _verify(root, manifest, resolve=None):
             context['assurance']['requestStart']==s['start'] and context['assurance']['requestEnd']==s['end'],'managed context relationships')
         for ref in calendar_sources(s['calendar']):meta.require(ref in sources and sources[ref]['role']=='local','missing calendar evidence')
         meta.require(context['assurance']['sourceRefs']==[a['calendarSource'] for a in s['acquisitions']],'assurance acquisition binding')
+        assurance=context['assurance']
+        meta.require((assurance['kind'],assurance['provider'],assurance['omissionAssumption'],assurance['overlapChecked'],assurance['tailChecked'])==
+            ('providerRelativeReconstructed','MOEX ISS RFUD minutes','providerRelativeSparse',True,True),'managed assurance policy')
         price=checked(entry['prices'],manifest['members'][entry['prices']])
         meta.require(price.stat().st_size<=MAX_MEMBER,'managed Parquet byte limit','resource_limit')
         _,pq=data.require_pyarrow()
         with pq.ParquetFile(price) as parquet:meta.require(parquet.metadata.num_rows<=MAX_ROWS,'managed row ceiling','resource_limit')
         frame=data.validate_references(data.read_prices(price),context,s['card'])
+        physical={int(r[0]):r for r in frame.itertuples(index=False,name=None)}
+        retained={};previous_acquisitions=[]
         meta.require(len(frame)==s['rows'] and ((frame.timestamp>=s['start']) & (frame.end<=s['end'])).all(),'managed physical row range/count')
         meta.closed(s['counts'],COUNT_KEYS+' overfetchMinutes','physical diagnostic counts')
         meta.require(all(type(v) is int and v>=0 for v in s['counts'].values()),'nonnegative counts')
@@ -322,11 +427,20 @@ def _verify(root, manifest, resolve=None):
         meta.sequence(s['acquisitions'],'acquisitions',128)
         for acquisition in s['acquisitions']:
             meta.closed(acquisition,ACQUISITION_KEYS,'acquisition range')
+            op=state['operations'].get(acquisition['operation'])
+            meta.require(op is not None and acquisition['policy']==op['policy'],'acquisition operation/policy binding')
             a,b=acquisition['start'],acquisition['end']
             meta.require(s['start']<=a<b<=s['end'] and a%meta.STEP==b%meta.STEP==0,'acquisition range')
             meta.integer(acquisition['frozenNow'],'acquisition frozen clock')
+            meta.require(acquisition['frozenNow']==op['counters']['frozenNow'],'acquisition operation cutoff')
             meta.integer(acquisition['overfetchMinutes'],'overfetch count',0,2_000_000)
             ids=acquisition['sources'];meta.require(type(ids) is list and len(ids)==len(set(ids)) and all(i in sources for i in ids),'missing retained range evidence')
+            attempts={r['attempt']:r for r in op['attempts']}
+            for ident in ids:
+                record=sources[ident]
+                meta.require(ident.split(':')[1]==acquisition['operation'],'acquisition source operation')
+                if record['receipt'] is not None:
+                    meta.require(attempts.get(record['receipt']['attempt'])==record['receipt'],'source/operation attempt relationship')
             roles={sources[i]['role'] for i in ids}
             meta.require({'card','borders','candles','calendar'}<=roles,'incomplete range source chain')
             for role in ('card','borders','calendar','prefixes'):
@@ -351,20 +465,30 @@ def _verify(root, manifest, resolve=None):
                     borders=borders_response(parse_json(bodies[record['body']]))
                     meta.require(record['details']['secId']==s['card']['secId'] and record['receipt']['path']==iss.PREFIX+s['card']['secId']+'/candleborders.json' and
                         record['receipt']['query']=={'iss.meta':'off'},'border source binding')
-            expected_coverage=convert([],raw_calendar,card,a,b,borders,acquisition['frozenNow'])[1]
+            empty_conversion=convert([],raw_calendar,card,a,b,borders,acquisition['frozenNow'])
+            expected_coverage=empty_conversion[1]
             meta.require(acquisition['coverage']==expected_coverage,'coverage does not follow then-known calendar/source limits')
             page_total=_pages([sources[i] for i in ids],s['card']['secId'],a,b)
             _diagnostics(acquisition['diagnostics'],a,b)
             counts=diagnostic_counts(acquisition['diagnostics'],acquisition['overfetchMinutes'])
+            from bisect import bisect_right
+            diagnostics=acquisition['diagnostics'];run_starts=[r['start'] for r in diagnostics]
+            def at(stamp):return diagnostics[bisect_right(run_starts,stamp)-1]['counts']
+            for run in empty_conversion[5]:
+                for stamp in range(run['start'],run['end'],meta.STEP):
+                    meta.require(at(stamp)['contradictedBuckets']==run['counts']['contradictedBuckets'],'calendar contradiction relationship')
             meta.require(counts['observedMinutes']+counts['overfetchMinutes']==page_total,'page/count relationships')
             prefix_id=acquisition['prefixSource']
             meta.require(prefix_id in ids and sources[prefix_id]['role']=='prefixes' and sources[prefix_id]['details']==dict(instrumentId=s['instrumentId'],start=a,end=b),'prefix source binding')
             prefixes=json.loads(bodies[sources[prefix_id]['body']],object_pairs_hook=meta._pairs)
             _prefixes(prefixes,a,b)
-            meta.require(sum(map(len,prefixes.values()))==counts['withheldMinutes'],'missing withheld minute prefix')
+            withheld=0
             for stamp,minutes in prefixes.items():
                 cov=calendar.clipped(acquisition['coverage'],int(stamp),int(stamp)+meta.STEP,('state','reason'))
-                meta.require(cov and all(p['state'] in ('unknown','partialTail') for p in cov),'withheld observation declared covered')
+                closed_prefix=cov and all(p['reason']=='calendarClosed' for p in cov) and int(stamp)+meta.STEP+120000>acquisition['frozenNow']
+                meta.require(closed_prefix or cov and all(p['state'] in ('unknown','partialTail') for p in cov),'withheld observation declared covered')
+                if not closed_prefix:withheld+=len(minutes)
+            meta.require(withheld==counts['withheldMinutes'],'missing withheld minute prefix')
             samples=[sources[i] for i in ids if sources[i]['role']=='boundary']
             meta.require(len(samples)<=64,'boundary sample limit')
             seen_buckets=set()
@@ -374,7 +498,41 @@ def _verify(root, manifest, resolve=None):
                 seen_buckets.add(stamp);_prefixes({str(stamp):minutes},a,b)
                 cov=calendar.clipped(acquisition['coverage'],stamp,stamp+meta.STEP,('state','reason'))
                 meta.require(len(cov)==1 and details['state']==cov[0]['state'],'boundary sample coverage')
-                if details['state'] in ('unknown','partialTail'):meta.require(prefixes.get(str(stamp))==minutes,'boundary/prefix mismatch')
+                if details['state'] in ('unknown','partialTail') or str(stamp) in prefixes:
+                    meta.require(str(stamp) in prefixes and minute_values(prefixes[str(stamp)])==minute_values(minutes),'boundary/prefix mismatch')
+                parsed=minute_values(minutes)
+                rebuilt,_,sample_counts,_,_,_=convert(iter(parsed),raw_calendar,card,stamp,stamp+meta.STEP,borders,acquisition['frozenNow'])
+                meta.require(all(sample_counts[k]==at(stamp)[k] for k in COUNT_KEYS.split()),'boundary sample/count relationship')
+                complete=details['state'] not in ('unknown','partialTail') and stamp+meta.STEP+120000<=acquisition['frozenNow']
+                for older,is_complete in retained.get(stamp,[]):preserve_sample(older,minutes,is_complete)
+                retained.setdefault(stamp,[]).append((minutes,complete))
+                row=physical.get(stamp)
+                if len(rebuilt):
+                    meta.require(row==next(rebuilt.itertuples(index=False,name=None)),'retained sample/physical OHLCV relationship')
+                elif cov[0]['reason']=='calendarClosed':meta.require(row is None,'retained closed sample/physical presence')
+                elif row is not None:
+                    first,last=parsed[0],parsed[-1]
+                    meta.require(row[2]==float(first[1]) and row[3]>=float(max(r[2] for r in parsed)) and row[4]<=float(min(r[3] for r in parsed)) and
+                        row[6]>=sum(r[5] for r in parsed) and row[7]==(first[0]-stamp)//60000 and row[8]>=(last[0]-stamp)//60000,
+                        'retained prefix/physical constraints')
+            # Every saved prefix remains authoritative even beyond the sample cap.
+            for stamp,minutes in prefixes.items():
+                if int(stamp) in seen_buckets:continue
+                for older,is_complete in retained.get(int(stamp),[]):preserve_sample(older,minutes,is_complete)
+                retained.setdefault(int(stamp),[]).append((minutes,False))
+                parsed=minute_values(minutes);row=physical.get(int(stamp))
+                if row is not None:
+                    meta.require(row[2]==float(parsed[0][1]) and row[3]>=float(max(r[2] for r in parsed)) and row[4]<=float(min(r[3] for r in parsed)) and
+                        row[6]>=sum(r[5] for r in parsed) and row[7]==(parsed[0][0]-int(stamp))//60000 and row[8]>=(parsed[-1][0]-int(stamp))//60000,
+                        'retained prefix/physical constraints')
+            if previous_acquisitions:
+                prior=dict(start=min(x['start'] for x in previous_acquisitions),end=max(x['end'] for x in previous_acquisitions),
+                    coverage=merged_coverage,diagnostics=merged_diagnostics,acquisitions=previous_acquisitions)
+                # Only previously traversed intervals constrain an overlapping acquisition.
+                for p in merged_coverage:
+                    x,y=max(a,p['start']),min(b,p['end'])
+                    if x<y:historical_overlap(prior,frame,frame,acquisition['coverage'],diagnostics,x,y)
+            previous_acquisitions.append(acquisition)
             merged_prefixes={k:v for k,v in merged_prefixes.items() if not a<=int(k)<b};merged_prefixes.update(prefixes)
             merged_diagnostics=merge_diagnostics(merged_diagnostics,acquisition['diagnostics'],a,b)
             merged_coverage=merge_coverage(merged_coverage,acquisition['coverage'],a,b);overfetch+=acquisition['overfetchMinutes']
@@ -388,15 +546,12 @@ def _verify(root, manifest, resolve=None):
                 meta.require(q=={'from':day,'till':day,'start':0,'iss.meta':'off'} and day in expected_dates and day not in seen_dates and
                     receipt['path']==iss.HISTORY+s['card']['secId']+'.json' and record['details']['secId']==s['card']['secId'],'daily query identity/date')
                 seen_dates.add(day)
-                doc=parse_json(bodies[record['body']]);rows=iss.table(doc,'history',('TRADEDATE','SECID','BOARDID','ASSETCODE'))
-                cursor=iss.table(doc,'history.cursor',('INDEX','TOTAL','PAGESIZE'),1)
-                meta.require(len(cursor)==1 and cursor[0]['INDEX']==0 and type(cursor[0]['TOTAL']) is int and cursor[0]['TOTAL']==len(rows)<=1 and
-                    type(cursor[0]['PAGESIZE']) is int and cursor[0]['PAGESIZE']>0,'daily cursor/key uniqueness')
+                doc=parse_json(bodies[record['body']]);rows,cursor=iss.history_page(doc,s['card']['secId'],ASSETS[s['card']['family']],day,0)
+                meta.require(cursor['TOTAL']==len(rows)<=1,'daily cursor/key uniqueness')
                 value=None
                 if rows:
                     row=rows[0];meta.require((row['TRADEDATE'],row['SECID'],row['BOARDID'],row['ASSETCODE'])==(day,s['card']['secId'],'RFUD',ASSETS[s['card']['family']]),'daily identity')
-                    from decimal import Decimal
-                    value={k:({'decimal':str(v)} if type(v) is Decimal else v) for k,v in row.items()}
+                    value=iss.daily_value(row)
                 if daily.get(day) is not None:meta.require(value is not None and _equivalent_daily(value,daily[day]),'conflicting retained daily values')
                 else:daily[day]=value
             meta.require(seen_dates==expected_dates,'missing requested daily facts')
@@ -413,7 +568,7 @@ def _verify(root, manifest, resolve=None):
         for fact in official_card['dateEvidence']:fact['source']=card_id+':'+fact['source']
         meta.require(official_card['dateEvidence']==s['card']['dateEvidence'],'dated card evidence relationship')
         meta.require(diagnostic_counts(merged_diagnostics,overfetch)==s['counts'],'exact current diagnostic counts')
-        meta.require(daily==s['dailyRows'],'daily payload/state relationship')
+        meta.require(set(daily)==set(s['dailyRows']) and all(_equivalent_daily(daily[d],s['dailyRows'][d]) for d in daily),'daily payload/state relationship')
         references=[STATE+'#'+s['instrumentId']+'/dailyRows'] if s['dailyHistory'] else []
         availability='referenceOnly' if any(v is not None for v in daily.values()) else 'unavailable'
         meta.require(s['card']['financial']==dict(availability=availability,references=references),'financial reference relationship')
@@ -441,7 +596,7 @@ def _verify(root, manifest, resolve=None):
         meta.require(quarantine==s['counts']['quarantinedRows'] and len(frame)<=s['counts']['observedMinutes']-s['counts']['excludedMinutes']-s['counts']['withheldMinutes'],'physical counts')
         statuses.append(coverage_status(s,frame))
     from . import READER_MODULES
-    names=set(READER_MODULES)|{'data_provider.'+n for n in ('moex_collect','moex_iss','moex_update','moex_publication','moex_data','moex_calendar','moex_manifest')}
+    names=set(READER_MODULES)|{'data_provider.'+n for n in ('moex_collect','moex_iss','moex_resolver','moex_update','moex_publication','moex_data','moex_calendar','moex_manifest')}
     meta.require(type(state['producer']) is dict and set(state['producer'])==names and all(type(v) is str and re.fullmatch('[0-9a-f]{64}',v) for v in state['producer'].values()),'producer closure')
     return manifest,state,dict(integrity='verified',coverage='complete' if all(x['coverage']=='complete' for x in statuses) else 'incomplete',
         references='complete' if all(s['referenceComplete'] for s in series) else 'incomplete',noOp=False,generationId=manifest['generationId'],instruments=statuses)
@@ -459,8 +614,10 @@ def _file_names(manifest):
 
 
 def _journal(root,doc):
-    meta.closed(doc,'schema phase root rootIdentity lockIdentity operation mode baseManifest baseFiles stage instrumentIds inputHashes targetManifest targetFiles','MOEX journal')
-    meta.require(doc['schema']=='moex.update.v1' and doc['phase'] in ('staging','applying') and doc['mode'] in ('initial','update'),'journal schema/phase')
+    meta.require(type(doc) is dict and doc.get('schema')==JOURNAL_SCHEMA,'unsupported managed journal format; preserve original artifacts','unsupported_format')
+    meta.closed(doc,'schema phase root rootIdentity lockIdentity operation mode baseManifest baseFiles stage instrumentIds inputHashes targetManifest targetFiles completion policy','MOEX journal')
+    meta.require(doc['phase'] in ('staging','applying') and doc['mode'] in ('initial','update'),'journal schema/phase')
+    validate_policy(doc['policy'])
     meta.require(type(doc['operation']) is str and re.fullmatch('[0-9a-f]{32}',doc['operation']),'operation ID')
     meta.require(doc['root']==os.path.normcase(str(root.resolve())) and [doc['rootIdentity'],doc['lockIdentity']]==identities(root),'pending root/lock identity')
     meta.require(doc['stage']=='.moex-stage-'+doc['operation'],'owned stage name')
@@ -486,6 +643,12 @@ def _journal(root,doc):
     if target:
         meta.require(all(doc['targetFiles'][n]==v for n,v in target['members'].items()),'target member bindings')
         meta.require(doc['targetFiles']['manifest.json']==dict(bytes=len(meta.canonical(target)),sha256=hashlib.sha256(meta.canonical(target)).hexdigest()),'target manifest binding')
+    if doc['phase']=='staging':meta.require(doc['completion'] is None,'initial staging completion must be empty')
+    else:
+        value=doc['completion'];meta.closed(value,'path bytes sha256','completion binding')
+        meta.require(value['path']=='.moex-success-'+doc['operation']+'.json','completion destination')
+        meta.integer(value['bytes'],'completion byte size',1,meta.MAX_JSON)
+        meta.require(type(value['sha256']) is str and re.fullmatch('[0-9a-f]{64}',value['sha256']),'completion hash')
     return doc
 
 
@@ -494,7 +657,7 @@ def _stage_files(root,doc):
     if not stage.exists():return []
     meta.require(stage.is_dir(),'stage must be a directory')
     entries=list(stage.rglob('*'))
-    allowed_files={STATE,EVIDENCE,'manifest.json','attempts.json','.'+STATE+'.tmp','.manifest.json.tmp','.attempts.json.tmp','pages.bin'}
+    allowed_files={STATE,EVIDENCE,'manifest.json','attempts.json','.'+STATE+'.tmp','.manifest.json.tmp','.attempts.json.tmp','pages.bin',COMPLETION,PHASE}
     allowed_files.update('pins/'+digest for digest in doc['inputHashes'])
     for ident in doc['instrumentIds']:
         allowed_files.update((f'prices/{ident}.parquet',f'context/{ident}.json',f'context/.{ident}.json.tmp'))
@@ -512,9 +675,12 @@ def _load_journal(root):
     doc=_journal(root,meta.read_json(canonical if canonical.exists() else temporary))
     if canonical.exists() and temporary.exists():
         other=_journal(root,meta.read_json(temporary))
-        stable=('root','rootIdentity','lockIdentity','operation','mode','baseManifest','baseFiles','stage','instrumentIds','inputHashes')
-        meta.require(all(doc[k]==other[k] for k in stable),'conflicting journal temporary')
-        meta.require(other==doc or (doc['phase']=='staging' and other['phase']=='applying'),'invalid temporary phase')
+        meta.require(other==doc and doc['phase']=='staging','conflicting initial journal temporary')
+    if not canonical.exists():
+        meta.require(doc['phase']=='staging' and doc['targetManifest'] is None and doc['completion'] is None,'only initial staging temporary has ownership')
+        _base_valid(root,doc)
+        for name in ('.moex-success-'+doc['operation']+'.json','..moex-success-'+doc['operation']+'.json.tmp'):
+            meta.require(not meta.safe_path(root/name).exists(),'foreign initial completion collision','source_conflict')
     _stage_files(root,doc)
     return doc
 
@@ -530,6 +696,7 @@ def _write_journal(root, doc, check, callback=None):
     meta.require(not temporary.exists(),'unexplained journal temporary','unowned_reservation')
     raw=meta.canonical(doc)
     meta.require(len(raw)<=meta.MAX_JSON,'journal byte limit','resource_limit')
+    scratch_check(root/doc['stage'],doc['policy']['limits']['maxScratchBytes'],len(raw)+18)
     with temporary.open('xb') as stream:
         middle=len(raw)//2
         stream.write(raw[:middle]);stream.flush();os.fsync(stream.fileno())
@@ -539,13 +706,19 @@ def _write_journal(root, doc, check, callback=None):
     os.replace(temporary,root/JOURNAL);fsync_directory(root)
 
 
-def begin(root,base,check,callback=None,*,instrument_ids,input_hashes):
+def journal_plan(root,base,files,instrument_ids,input_hashes,policy,opid=None,identity=None):
+    opid=opid or uuid.uuid4().hex
+    # 256-bit identity fields bound native device/inode widths conservatively.
+    root_id,lock_id=identity or ([[2**256-1]*2]*2)
+    return dict(schema=JOURNAL_SCHEMA,phase='staging',root=os.path.normcase(str(root.resolve())),rootIdentity=root_id,lockIdentity=lock_id,
+        operation=opid,mode='initial' if base is None else 'update',baseManifest=base,baseFiles=files,stage='.moex-stage-'+opid,
+        instrumentIds=instrument_ids,inputHashes=input_hashes,targetManifest=None,targetFiles=None,completion=None,policy=policy)
+
+
+def begin(root,base,check,callback=None,*,instrument_ids,input_hashes,policy):
     if pending(root):raise PendingError('MOEX transaction or unexplained collector residue')
     files={n:blob(root/n) for n in _file_names(base)}
-    opid=uuid.uuid4().hex;root_id,lock_id=identities(root)
-    doc=dict(schema='moex.update.v1',phase='staging',root=os.path.normcase(str(root.resolve())),rootIdentity=root_id,lockIdentity=lock_id,
-        operation=opid,mode='initial' if base is None else 'update',baseManifest=base,baseFiles=files,stage='.moex-stage-'+opid,
-        instrumentIds=instrument_ids,inputHashes=input_hashes,targetManifest=None,targetFiles=None)
+    doc=journal_plan(root,base,files,instrument_ids,input_hashes,policy,identity=identities(root))
     _checkpoint(callback,'beforeJournal',check)
     # Explicit first-write test seam: complete temporary is recoverable only after validation.
     _write_journal(root,doc,check,callback)
@@ -573,21 +746,45 @@ def _cleanup(root,doc,check,callback=None):
 def _base_valid(root,doc):
     for relative,info in doc['baseFiles'].items():meta.require(matches(root/relative,info),'base changed during staging','source_conflict')
     if doc['baseManifest'] is not None:return _verify(root,doc['baseManifest'])[2]
-    meta.require(not any((root/n).exists() for n in ('manifest.json',STATE,EVIDENCE)),'foreign initial files')
+    names={STATE,EVIDENCE,'manifest.json'}|{f'{folder}/{ident}.{suffix}' for ident in doc['instrumentIds'] for folder,suffix in (('prices','parquet'),('context','json'))}
+    meta.require(not any((root/n).exists() for n in names),'foreign initial files')
     return dict(integrity='unpublished',coverage='unpublished',references='unrequested',noOp=False)
+
+
+def completion(root,doc):
+    binding=doc['completion'];stage=root/doc['stage']/COMPLETION;live=meta.safe_path(root/binding['path'])
+    info={k:binding[k] for k in ('bytes','sha256')}
+    temporary=meta.safe_path(live.with_name('.'+live.name+'.tmp'))
+    meta.require(not temporary.exists(),'foreign live completion temporary','source_conflict')
+    if live.exists():meta.require(matches(live,info),'foreign live completion collision','source_conflict')
+    if stage.exists():meta.require(matches(stage,info),'conflicting staged completion','member_integrity')
+    meta.require(matches(live,info) or matches(stage,info),'missing bound completion','member_integrity')
+    path=live if live.exists() else stage;value=meta.read_json(path)
+    meta.closed(value,'schema operation generationId noOp outcome record','completion')
+    meta.require(value['schema']=='moex.success.v2' and value['operation']==doc['operation'] and value['generationId']==doc['targetManifest']['generationId'] and
+        type(value['noOp']) is bool and value['noOp']==(doc['baseManifest']==doc['targetManifest']),'completion identity/outcome')
+    meta.require(path.read_bytes()==meta.canonical(value),'canonical completion')
+    validate_operation(value['record'],doc['operation'])
+    meta.require(value['record']['policy']==doc['policy'],'completion operation policy')
+    meta.closed(value['outcome'],'integrity coverage references','completion outcome')
+    return value
 
 
 def _apply(root,doc,check,callback=None):
     _journal(root,doc);check();_stage_files(root,doc)
     stage=root/doc['stage'];target=doc['targetFiles'];base=doc['baseFiles']
+    finished=completion(root,doc)
     # Check every destination before any install, including unchanged members.
     for relative,info in target.items():
         live=meta.safe_path(root/relative)
         meta.require(matches(live,info) or matches(live,base.get(relative)),f'foreign/missing live target: {relative}','source_conflict')
         if not matches(live,info):meta.require(matches(stage/relative,info),f'missing staged target: {relative}','member_integrity')
     def resolve(relative):return root/relative if matches(root/relative,target[relative]) else stage/relative
-    result=_verify(root,doc['targetManifest'],resolve)[2]
-    scratch_check(stage,1024*MIB)
+    _,target_state,result=_verify(root,doc['targetManifest'],resolve)
+    if not finished['noOp']:
+        meta.require(target_state['parentGeneration']==(doc['baseManifest']['generationId'] if doc['baseManifest'] else None),'target parent generation')
+        meta.require(target_state['operations'].get(doc['operation'])==finished['record'],'completion/state operation relationship')
+    meta.require(finished['outcome']=={k:result[k] for k in ('integrity','coverage','references')},'completion verified outcome')
     _checkpoint(callback,'preflightComplete',check)
     names=sorted(set(target)-{'manifest.json'})+['manifest.json']
     for relative in names:
@@ -600,38 +797,61 @@ def _apply(root,doc,check,callback=None):
         _checkpoint(callback,'installed:'+relative,check)
     result=_verify(root,doc['targetManifest'])[2]
     _checkpoint(callback,'afterManifest',check)
-    receipt=root/('.moex-success-'+doc['operation']+'.json')
-    payload=meta.canonical(dict(schema='moex.success.v1',operation=doc['operation'],generationId=doc['targetManifest']['generationId']))
-    meta.safe_path(receipt);temporary=meta.safe_path(receipt.with_name('.'+receipt.name+'.tmp'))
-    if temporary.exists():
-        meta.require(temporary.is_file() and temporary.read_bytes()==payload,'foreign success temporary')
-    if receipt.exists():meta.require(receipt.read_bytes()==payload,'foreign success receipt')
-    elif temporary.exists():os.replace(temporary,receipt);fsync_directory(root)
-    else:write_text_atomic(receipt,payload.decode())
-    if temporary.exists():temporary.unlink()
+    completion(root,doc)
+    receipt=root/doc['completion']['path']
+    if not receipt.exists():
+        _checkpoint(callback,'beforeCompletionMove',check)
+        os.replace(stage/COMPLETION,receipt);fsync_directory(root)
+        _checkpoint(callback,'afterCompletionMove',check)
     _checkpoint(callback,'successReceipt',check)
     _cleanup(root,doc,check,callback)
+    result.update(noOp=finished['noOp'],acquisition=finished['record']['counters'])
     return result
 
 
-def finish(root,doc,manifest,check,*,limit,callback=None):
+def finish(root,doc,manifest,check,*,limit,record,callback=None,ownership_check=None):
     stage=root/doc['stage']
     manifest_path=stage/'manifest.json'
     raw=meta.canonical(manifest);meta.require(len(raw)<=meta.MAX_JSON,'manifest size limit')
-    scratch_check(stage,limit,len(raw)*2+meta.MAX_JSON)
-    write_text_atomic(manifest_path,raw.decode())
-    target={n:blob(stage/n) if (stage/n).exists() else blob(root/n) for n in _file_names(manifest)}
-    prospective={**doc,'phase':'applying','targetManifest':manifest,'targetFiles':target}
-    _journal(root,prospective)
+    no_op=manifest==doc['baseManifest']
+    if no_op:target=dict(doc['baseFiles'])
+    else:
+        check(len(raw));write_text_atomic(manifest_path,raw.decode())
+        target={n:blob(stage/n) if (stage/n).exists() else blob(root/n) for n in _file_names(manifest)}
     # Same composed verification/preflight is repeated by _apply after durable phase change.
     for n,info in target.items():
         meta.require(matches(root/n,doc['baseFiles'].get(n)),'foreign destination before applying','source_conflict')
-    _verify(root,manifest,lambda n:stage/n if (stage/n).exists() else root/n)
+    _,target_state,result=_verify(root,manifest,lambda n:root/n if no_op else stage/n if (stage/n).exists() else root/n)
+    if not no_op:
+        meta.require(target_state['parentGeneration']==(doc['baseManifest']['generationId'] if doc['baseManifest'] else None),'target parent generation')
+        meta.require(target_state['operations'].get(doc['operation'])==record,'completion/state operation relationship')
     _checkpoint(callback,'targetValidated',check)
-    scratch_check(stage,limit,len(meta.canonical(prospective))*2)
-    _write_journal(root,prospective,check,callback)
-    _checkpoint(callback,'applying',check)
-    return _apply(root,prospective,check,callback)
+    validate_operation(record,doc['operation'])
+    payload=meta.canonical(dict(schema='moex.success.v2',operation=doc['operation'],generationId=manifest['generationId'],noOp=no_op,
+        outcome={k:result[k] for k in ('integrity','coverage','references')},record=record))
+    meta.require(len(payload)<=meta.MAX_JSON,'completion byte limit','resource_limit')
+    binding=dict(path='.moex-success-'+doc['operation']+'.json',bytes=len(payload),sha256=hashlib.sha256(payload).hexdigest())
+    prospective={**doc,'phase':'applying','targetManifest':manifest,'targetFiles':target,'completion':binding}
+    _journal(root,prospective);revision=meta.canonical(prospective)
+    meta.require(len(revision)<=meta.MAX_JSON,'phase journal byte limit','resource_limit')
+    scratch_check(stage,limit,len(payload)+len(revision))
+    meta.require(not (root/binding['path']).exists() and not (root/('.'+binding['path']+'.tmp')).exists(),'foreign completion destination','source_conflict')
+    with CappedOutput(stage/COMPLETION,check,meta.MAX_JSON) as stream:
+        _checkpoint(callback,'completionCreated',check)
+        middle=len(payload)//2;stream.write(payload[:middle]);stream.flush();os.fsync(stream.raw.fileno())
+        _checkpoint(callback,'completionPartial',check)
+        stream.write(payload[middle:]);stream.flush();os.fsync(stream.raw.fileno())
+    _checkpoint(callback,'completionFlushed',check)
+    completion(root,prospective)
+    with CappedOutput(stage/PHASE,check,meta.MAX_JSON) as stream:
+        middle=len(revision)//2;stream.write(revision[:middle]);stream.flush();os.fsync(stream.raw.fileno())
+        _checkpoint(callback,'phasePartial',check)
+        stream.write(revision[middle:]);stream.flush();os.fsync(stream.raw.fileno())
+    _checkpoint(callback,'phaseTemporary',check)
+    os.replace(stage/PHASE,root/JOURNAL);fsync_directory(root)
+    ownership_check=ownership_check or check
+    _checkpoint(callback,'applying',ownership_check)
+    return _apply(root,prospective,ownership_check,callback)
 
 
 def abort(root,*,_failpoint=None):
@@ -640,7 +860,7 @@ def abort(root,*,_failpoint=None):
             meta.require((root/'manifest.json').is_file(),'unowned/incomplete reservation; use a fresh destination','unowned_reservation')
             result=_verify(root,meta.read_json(root/'manifest.json'))[2];result['noOp']=True;return result
         doc=_load_journal(root)
-        meta.require(doc['phase']=='staging','applying cannot be aborted; recover forward','pending_update')
+        if doc['phase']!='staging':raise PendingError('applying cannot be aborted; recover forward',error_code='pending_update')
         result=_base_valid(root,doc)
         _cleanup(root,doc,check,_failpoint);result['action']='aborted';return result
 
@@ -653,6 +873,7 @@ def recover(root,*,_failpoint=None):
         doc=_load_journal(root)
         if not (root/JOURNAL).exists():
             # A fully validated first temporary may be adopted only by this explicit operation.
+            _base_valid(root,doc)
             os.replace(root/TEMP,root/JOURNAL);fsync_directory(root)
         if doc['phase']=='staging':
             _base_valid(root,doc)

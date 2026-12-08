@@ -8,7 +8,7 @@ from .moex_calendar import validate_context
 from .moex_data import arrow_schema, canonical_rows, validate_references, verify_contents
 
 
-def _write_instrument(root, source, checkpoint=lambda name: None):
+def _write_instrument(root, source, checkpoint=lambda name: None, *, _managed_output=None, _managed_check=None):
     """One member writer shared by fixture publication and owned managed staging."""
     meta.closed(source, "card context rows", "publication source")
     ident = meta.validate_card(source["card"])
@@ -21,9 +21,17 @@ def _write_instrument(root, source, checkpoint=lambda name: None):
         path = meta.safe_path(root, entry[key])
         path.parent.mkdir(exist_ok=True)
         if key == "prices":
-            pq.write_table(pa.Table.from_pandas(frame, schema=arrow_schema(), preserve_index=False), path, compression="zstd", row_group_size=8192)
+            table = pa.Table.from_pandas(frame, schema=arrow_schema(), preserve_index=False)
+            if _managed_output is None:
+                pq.write_table(table, path, compression="zstd", row_group_size=8192)
+            else:
+                with _managed_output(path) as output:
+                    pq.write_table(table, output, compression="zstd", row_group_size=8192)
         else:
-            write_text_atomic(path, meta.canonical(context).decode())
+            raw = meta.canonical(context)
+            if _managed_check is not None:
+                _managed_check(len(raw))
+            write_text_atomic(path, raw.decode())
         members[entry[key]] = dict(bytes=path.stat().st_size, sha256=file_sha256(path))
         checkpoint("betweenMembers")
     return entry, members

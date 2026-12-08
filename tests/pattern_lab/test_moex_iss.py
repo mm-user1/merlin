@@ -108,7 +108,8 @@ def test_connection_retry_counts_and_closed_response():
         if count<3:raise TimeoutError('synthetic timeout')
         return iss.Response(url,200,{},iter([b'{}']))
     c=client(transport);assert c.request('/iss/securities/SiH0.json',{})[0]=={}
-    assert c.attempts==3 and [r['error'] for r in c.receipts]==['TimeoutError','TimeoutError',None]
+    assert c.attempts==3 and [r['error'] for r in c.receipts]==['TimeoutError: synthetic timeout','TimeoutError: synthetic timeout',None]
+    assert [r['retry'] for r in c.receipts]==['retry','retry','succeeded']
 
 
 @pytest.mark.parametrize('bad',['identity','date','missing','cursorIndex','cursorTotal','emptyPromised','duplicate','booleanCursor'])

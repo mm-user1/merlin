@@ -53,6 +53,15 @@ remain protected; broad cleanup and privilege changes are not test mechanisms.
 B03's overlapping aligned 5m tails count a wall-clock interval once while strict
 ownership refusal remains active.
 
+Include `test_moex_collector_followup.py` in the MOEX group. It covers v2 managed
+formats, ordered prefixes, retained sample/physical reconciliation, both calendar
+clocks, per-bucket unsampled facts, typed source admission, capped writes and actual
+completion/phase/no-op process deaths. Resolver tests use a fixed isolated child
+that denies DNS/socket access itself; parent monkey-patching cannot constrain a
+fresh interpreter. Socket/TLS spies check numeric connect and original host identity.
+The stalled-child check allows 0.5 seconds of scheduling/reap tolerance beyond its
+0.8-second budget and requires no surviving child. These are offline tests.
+
 For this collector, run the shared provider group with both
 `test_pattern_lab_collector.py` **and** `test_pattern_lab_recovery.py`, plus provider,
 manifest, lock, attribution and auxiliary tests; then data-input/consumer routes

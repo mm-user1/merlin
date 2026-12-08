@@ -375,6 +375,10 @@ runs during reads/imports. Initial collect requires an absent root; update requi
 the complete desired roster of a verified managed pack. JSON separates integrity,
 coverage, requested references and no-op; an incomplete no-op exits 1. Ordinary
 price/context verification differs from full managed `moex-data verify`.
+Corrected managed metadata is explicitly v2; legacy managed operations refuse with
+`unsupported_format`. Ordinary idle old v2 price/context inspection stays supported.
+No-op adds its operation receipt while preserving authoritative pack bytes. Applying
+transactions must recover forward; abort returns exit 4 / `pending_update`.
 No financial execution, study integration or populated production root is implied.
 
 ## Parquet schema v1

@@ -50,7 +50,8 @@ def test_real_process_interruption(tmp_path,point):
         with pytest.raises(DataError,match='unowned'):managed.abort(root)
     else:
         with pytest.raises(PendingError):data.inspect_pack(root,verify=True)
-        with pytest.raises(DataError,match='cannot be aborted'):managed.abort(root)
+        with pytest.raises(PendingError,match='cannot be aborted') as error:managed.abort(root)
+        assert error.value.error_code=='pending_update'
         result=managed.recover(root);assert result['integrity']=='verified'
         before=files(root);assert managed.recover(root)['noOp'] and managed.abort(root)['noOp']
         assert before==files(root)

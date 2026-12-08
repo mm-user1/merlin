@@ -17,6 +17,8 @@ if sys.argv[1]=='missingDaily':transport.daily=False
 if sys.argv[1]=='interrupt':
     def transport(*args):raise KeyboardInterrupt()
 iss.http_transport=transport;iss.time=Clock()
+def deny_resolver(*args,**kwargs):raise AssertionError('synthetic CLI must never launch DNS')
+iss.resolve_addresses=deny_resolver
 sys.exit(main(sys.argv[2:]))
 '''
     p=subprocess.run([sys.executable,'-B','-X','utf8','-c',code,mode,'moex-data',*map(str,args)],capture_output=True,timeout=60)
