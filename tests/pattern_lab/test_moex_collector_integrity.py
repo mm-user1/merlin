@@ -144,6 +144,7 @@ def test_foreign_stage_refuses_before_applying(tmp_path,mode,point,directory):
     else:markers[0].unlink()
     managed.abort(root)
     if before:assert authoritative(root)==before and managed.verify(root)['integrity']=='verified'
+
     else:assert not managed.pending(root)
 
 
@@ -679,3 +680,131 @@ def test_bounded_staging_io_keeps_domain_error_and_ownership(tmp_path,monkeypatc
     else:assert len(reads)==1
     managed.abort(root);assert not managed.pending(root)
     if before:assert authoritative(root)==before and managed.verify(root)['integrity']=='verified'
+
+
+QUERY_BOUNDARIES=[
+    ('scalar','a=one&n=2',{'a':'one','n':2},True),
+    ('empty','',{},True),('declared-empty','a=',{'a':''},True),
+    ('undeclared-empty','a=one&extra=',{'a':'one'},False),
+    ('empty-key','a=one&=x',{'a':'one'},False),
+    ('blank-last','a=one&a=',{'a':'one'},False),
+    ('blank-first','a=&a=one',{'a':'one'},False),
+    ('both-blank','a=&a=',{'a':''},False),
+    ('identical','a=one&a=one',{'a':'one'},False),
+    ('different','a=one&a=two',{'a':'one'},False),
+    ('reordered','b=two&a=one',{'a':'one','b':'two'},True),
+    ('encoded-key','%61=one',{'a':'one'},True),
+    ('encoded-alias','a=one&%61=',{'a':'one'},False),
+    ('plus-space','a=one+two',{'a':'one two'},True),
+    ('percent-space','a=one%20two',{'a':'one two'},True),
+    ('literal-plus','a=one%2Btwo',{'a':'one+two'},True),
+    ('encoded-delimiters','a=x%26b%3Dy',{'a':'x&b=y'},True),
+    ('decode-once','a=%252B',{'a':'%2B'},True),
+    ('no-second-decode','a=%252B',{'a':'+'},False),
+    ('malformed-query','missing_equality',{},False),
+]
+
+
+@pytest.mark.parametrize('name,query,declared,valid',QUERY_BOUNDARIES,ids=[r[0] for r in QUERY_BOUNDARIES])
+def test_complete_decoded_query_boundary_table(name,query,declared,valid):
+    row=dict(url='http://iss.moex.com/iss/card.json'+('?' + query if query else ''),path='/iss/card.json',query=declared,
+        attempt=1,retrievedAt=T,status=200,wireBytes=0,decodedBytes=0,sha256='a'*64,error=None,retry='succeeded',errorTruncated=False)
+    if valid:
+        managed.validate_attempt(row,1024,scheme='http');managed.validate_attempt(row,1024,receipt=True)
+    else:
+        for kwargs in ({'scheme':'http'},{'receipt':True}):
+            with pytest.raises(DataError,match='attempt.*query') as error:managed.validate_attempt(row,1024,**kwargs)
+            assert error.value.error_code=='invalid_moex'
+
+
+@pytest.mark.parametrize('location',['retry','matched-success'])
+@pytest.mark.parametrize('suffix',['&iss.meta=','&iss.meta=on','&%69ss.meta='])
+def test_full_query_provenance_preserves_duplicate_occurrences(tmp_path,location,suffix):
+    root,original=retry_pack(tmp_path,'timeout');manifest=(root/'manifest.json').read_bytes();saved=(root/managed.EVIDENCE).read_bytes()
+    opid=next(iter(original['operations']));number=original['operations'][opid]['attempts'][0]['attempt']
+    if location=='matched-success':
+        records,_=managed.read_evidence(root/managed.EVIDENCE);card=next(r for r in records.values() if r['role']=='card');number=card['receipt']['attempt']
+        def mutate(rows):next(r for r in rows if r.get('id')==card['id'])['receipt']['url']+=suffix
+        reseal_evidence(root,mutate)
+    state=read(root/managed.STATE);next(r for r in state['operations'][opid]['attempts'] if r['attempt']==number)['url']+=suffix;reseal(root,state)
+    with pytest.raises(DataError,match='attempt exact endpoint/query') as error:managed.verify(root)
+    assert error.value.error_code=='invalid_moex'
+    (root/managed.EVIDENCE).write_bytes(saved);reseal(root,original)
+    assert (root/'manifest.json').read_bytes()==manifest and managed.verify(root)['integrity']=='verified'
+
+
+NUMERIC_BOUNDARIES=[
+    ('zero-int',b'0',True,None),('zero-float',b'0.0',True,None),('finite-float',b'0.25',True,None),
+    ('limit-int',b'600',True,None),('limit-float',b'600.0',True,None),
+    ('negative',b'-1.0',False,'operation elapsed limit'),('over-limit',b'601.0',False,'operation elapsed limit'),
+    ('boolean',b'true',False,'operation elapsed limit'),('string',b'"1"',False,'operation elapsed limit'),
+    ('positive-overflow',b'1e309',False,'invalid managed numeric metadata'),
+    ('negative-overflow',b'-1e309',False,'invalid managed numeric metadata'),
+    ('nan',b'NaN',False,'nonfinite JSON'),('infinity',b'Infinity',False,'nonfinite JSON'),
+    ('negative-infinity',b'-Infinity',False,'nonfinite JSON'),('noncanonical',b'0e0',False,'canonical'),
+]
+
+
+def elapsed_token(raw,record,token):
+    marker=b'"elapsedSeconds":'+meta.canonical(record['counters']['elapsedSeconds'])+b','
+    assert raw.count(marker)==1
+    return raw.replace(marker,b'"elapsedSeconds":'+token+b',')
+
+
+@pytest.mark.parametrize('name,token,valid,message',NUMERIC_BOUNDARIES,ids=[r[0] for r in NUMERIC_BOUNDARIES])
+def test_saved_numeric_boundary_table(tmp_path,name,token,valid,message):
+    from .test_moex_cli import cli
+    req=request(tmp_path/'input',end=T+STEP);root=tmp_path/'pack'
+    collect.collect(req,root,transport=Transport([minute(T)]),clock=Clock());assert managed.verify(root)['integrity']=='verified'
+    original=authoritative(root);state=read(root/managed.STATE);record=next(iter(state['operations'].values()))
+    raw=elapsed_token(original[managed.STATE],record,token);(root/managed.STATE).write_bytes(raw)
+    manifest=read(root/'manifest.json');manifest['provenance']=[f'{managed.STATE_SCHEMA}:{len(raw)}:{hashlib.sha256(raw).hexdigest()}']
+    manifest['generationId']=meta.digest({k:v for k,v in manifest.items() if k!='generationId'});(root/'manifest.json').write_bytes(meta.canonical(manifest))
+    if valid:assert managed.verify(root)['integrity']=='verified'
+    else:
+        with pytest.raises(DataError,match=message) as error:managed.verify(root)
+        assert error.value.error_code=='invalid_moex'
+        if name in ('positive-overflow','negative-overflow','over-limit'):
+            code,status,_=cli(['verify','--data-root',root]);assert code==2 and status['errorCode']=='invalid_moex'
+    assert (root/managed.STATE).read_bytes()==raw
+    for path,body in original.items():(root/path).write_bytes(body)
+    assert authoritative(root)==original and managed.verify(root)['integrity']=='verified'
+
+
+@pytest.mark.parametrize('name,token,valid,message',[('unchanged',None,True,None),*NUMERIC_BOUNDARIES],ids=['unchanged',*[r[0] for r in NUMERIC_BOUNDARIES]])
+def test_completion_numeric_boundary_recovery_preserves_ownership(tmp_path,name,token,valid,message):
+    from .test_moex_cli import cli
+    req=request(tmp_path/'input',end=T+STEP);root=tmp_path/'pack'
+    collect.collect(req,root,transport=Transport([minute(T)]),clock=Clock());before=authoritative(root)
+    receipts={p.name:p.read_bytes() for p in root.glob('.moex-success-*')}
+    # Invalid cases and unchanged control have real pending replacements; finite
+    # accepted elapsed variants use a no-op, whose separate completion record is valid.
+    rows=[minute(T)]
+    if not valid or token is None:
+        req=request(tmp_path/'input',end=T+2*STEP);rows.append(minute(T+STEP))
+    class Interrupted(Exception):pass
+    def interrupt(point):
+        if point=='applying':raise Interrupted()
+    with pytest.raises(Interrupted):collect.update(req,root,transport=Transport(rows),clock=Clock(),_failpoint=interrupt)
+    journal=(root/managed.JOURNAL).read_bytes();doc=read(root/managed.JOURNAL);assert doc['phase']=='applying'
+    path=root/doc['stage']/managed.COMPLETION;original=path.read_bytes();value=read(path)
+    assert managed.completion(root,doc)==value and authoritative(root)==before
+    if token is not None:
+        path.write_bytes(elapsed_token(original,value['record'],token));doc['completion'].update(managed.blob(path));(root/managed.JOURNAL).write_bytes(meta.canonical(doc))
+    pending={p.relative_to(root).as_posix():p.read_bytes() for p in (root/doc['stage']).rglob('*') if p.is_file()}
+    mutated_journal=(root/managed.JOURNAL).read_bytes()
+    if not valid:
+        with pytest.raises(DataError,match=message) as error:managed.recover(root)
+        assert error.value.error_code=='invalid_moex'
+        if name in ('positive-overflow','negative-overflow'):
+            code,status,_=cli(['recover','--data-root',root]);assert code==2 and status['errorCode']=='invalid_moex'
+        assert authoritative(root)==before and {p.name:p.read_bytes() for p in root.glob('.moex-success-*')}==receipts
+        assert managed.pending(root) and (root/managed.JOURNAL).read_bytes()==mutated_journal
+        assert {p.relative_to(root).as_posix():p.read_bytes() for p in (root/doc['stage']).rglob('*') if p.is_file()}==pending
+        path.write_bytes(original);(root/managed.JOURNAL).write_bytes(journal)
+    result=managed.recover(root)
+    assert result['integrity']=='verified' and not managed.pending(root) and managed.verify(root)['integrity']=='verified'
+    assert all((root/n).read_bytes()==body for n,body in receipts.items())
+    assert len(list(root.glob('.moex-success-*')))==len(receipts)+1
+    if not valid or token is None:assert authoritative(root)!=before and not result['noOp']
+    else:assert authoritative(root)==before and result['noOp']

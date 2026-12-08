@@ -80,6 +80,13 @@ with initial/update preservation and ordinary abort. T02-4 also reruns the origi
 reviewer boundary probe and predecessor seven/three-case probes. Its supplemental
 runner explicitly selects only `--gates provenance boundaries archives`; retained
 calendar, resolver, arithmetic and capacity receipts are historical, not fresh passes.
+T02-5 preserves all 176 prior integrity cases and adds compact query/numeric boundary
+tables. These cover empty/duplicate/once-decoded query values, full retry/success
+provenance, state numeric errors and completion recovery before replacements, with
+restoration and actual CLI controls. Its scoped runner selects `--groups moex cli`
+and `--gates provenance boundaries archives`, plus the four reviewer/predecessor
+probes. Protected shared-provider/consumer receipts and their Windows link-permission
+limitations remain historical; those groups are not fresh T02-5 passes.
 
 For this collector, run the shared provider group with both
 `test_pattern_lab_collector.py` **and** `test_pattern_lab_recovery.py`, plus provider,

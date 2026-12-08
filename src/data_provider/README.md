@@ -504,6 +504,12 @@ types before URL/query parsing, interval construction or keyed lookup. Every att
 digest is null or lowercase SHA-256; a successful attempt requires a digest. A timeout
 before receiving a body may have a null digest, while a retried HTTP error body may
 have a valid digest. Malformed shapes and URL/query syntax yield `invalid_moex`.
+Exact decoded query comparison retains blank values and every duplicate occurrence.
+A declared single empty value is valid; undeclared or duplicate values cannot vanish.
+Percent encoding is decoded once, preserving ordinary space/literal-plus semantics.
+Saved state and completion records reject numeric overflow through `invalid_moex`
+while retaining finite/type bounds and exact canonical-byte equality. Recovery checks
+completion before replacements and leaves refused pending transactions intact.
 
 Scratch is logical file bytes for current staged files plus root ownership records.
 Pre-write accounting includes eight-byte page framing, gzip headers/trailers, Parquet

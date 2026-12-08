@@ -166,7 +166,7 @@ def validate_attempt(r, max_response, *, scheme=None, receipt=False):
     for key in ('wireBytes','decodedBytes'):meta.integer(r[key],key,0,max_response)
     meta.integer(r['attempt'],'attempt',1,15000);meta.integer(r['retrievedAt'],'retrieval clock')
     try:
-        url=urlsplit(r['url']);query=parse_qs(url.query,strict_parsing=True)
+        url=urlsplit(r['url']);query=parse_qs(url.query,strict_parsing=True,keep_blank_values=True)
     except ValueError as exc:meta.fail(f'attempt URL/query parsing: {exc}')
     meta.require(url.scheme in ('http','https') and (scheme is None or url.scheme==scheme) and url.netloc=='iss.moex.com','attempt transport')
     meta.require(url.path==r['path'] and not url.fragment and query=={k:[str(v)] for k,v in r['query'].items()},'attempt exact endpoint/query')
@@ -375,6 +375,12 @@ def state_binding(manifest):
     return dict(bytes=int(match[1]),sha256=match[2])
 
 
+def _canonical_record(value):
+    """Keep decoded saved numeric metadata failures inside the provider contract."""
+    try:return meta.canonical(value)
+    except (ValueError,OverflowError) as exc:meta.fail(f'invalid managed numeric metadata: {exc}')
+
+
 def _verify(root, manifest, resolve=None):
     """Already-locked full managed verifier, also used on composed applying targets."""
     manifest=meta.validate_manifest(manifest)
@@ -384,7 +390,7 @@ def _verify(root, manifest, resolve=None):
         meta.require(matches(path,expected),f'managed member mismatch: {relative}','member_integrity')
         return path
     state_path=checked(STATE,state_binding(manifest));state=meta.read_json(state_path)
-    meta.require(state_path.read_bytes()==meta.canonical(state),'noncanonical collection state')
+    meta.require(state_path.read_bytes()==_canonical_record(state),'noncanonical collection state')
     meta.closed(state,'schema parentGeneration dailyHistory instruments evidence producer operations','collection state')
     meta.require(state['schema']==STATE_SCHEMA and type(state['dailyHistory']) is bool,'collection schema/policy')
     meta.require(state['parentGeneration'] is None or re.fullmatch('[0-9a-f]{64}',state['parentGeneration']),'parent generation')
@@ -774,7 +780,7 @@ def completion(root,doc):
     meta.closed(value,'schema operation generationId noOp outcome record','completion')
     meta.require(value['schema']=='moex.success.v2' and value['operation']==doc['operation'] and value['generationId']==doc['targetManifest']['generationId'] and
         type(value['noOp']) is bool and value['noOp']==(doc['baseManifest']==doc['targetManifest']),'completion identity/outcome')
-    meta.require(path.read_bytes()==meta.canonical(value),'canonical completion')
+    meta.require(path.read_bytes()==_canonical_record(value),'canonical completion')
     validate_operation(value['record'],doc['operation'])
     meta.require(value['record']['policy']==doc['policy'],'completion operation policy')
     meta.closed(value['outcome'],'integrity coverage references','completion outcome')
