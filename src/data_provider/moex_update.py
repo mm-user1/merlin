@@ -284,7 +284,10 @@ def read_evidence(path):
             if record['role'] in ('local','calendar','boundary','prefixes'):meta.require(receipt is None,'local source is not a retrieval')
             else:
                 meta.closed(receipt,'url path query attempt retrievedAt status wireBytes decodedBytes sha256 error retry errorTruncated','retrieval')
-                meta.require(receipt['status']==200 and receipt['error'] is None and receipt['attempt']>=1,'successful source receipt required')
+                meta.require(type(receipt['status']) is int and receipt['status']==200 and receipt['error'] is None and receipt['retry']=='succeeded',
+                    'successful source receipt required')
+                meta.require(type(receipt['errorTruncated']) is bool and type(receipt['url']) is str and type(receipt['path']) is str and
+                    type(receipt['query']) is dict and all(type(k) is str and type(v) in (str,int) for k,v in receipt['query'].items()),'receipt field types')
                 meta.require(type(receipt['sha256']) is str and re.fullmatch('[0-9a-f]{64}',receipt['sha256']),'receipt digest')
                 for key in ('wireBytes','decodedBytes'):meta.integer(receipt[key],key,0,8*MIB)
                 meta.require(receipt['url'].startswith(('http://iss.moex.com/iss/','https://iss.moex.com/iss/')),'receipt origin')
@@ -402,7 +405,10 @@ def _verify(root, manifest, resolve=None):
     attempts={opid:{r['attempt']:r for r in record['attempts']} for opid,record in state['operations'].items()}
     for ident,source in sources.items():
         if source['receipt'] is not None:
-            meta.require(attempts.get(ident.split(':')[1],{}).get(source['receipt']['attempt'])==source['receipt'],
+            receipt=source['receipt'];attempt=attempts.get(ident.split(':')[1],{}).get(receipt['attempt'])
+            meta.require(attempt==receipt and attempt['retry']=='succeeded' and
+                all(type(attempt[k]) is type(v) for k,v in receipt.items()) and
+                all(type(attempt['query'][k]) is type(v) for k,v in receipt['query'].items()),
                 'source/operation attempt relationship')
     for s in series:
         meta.closed(s,SERIES_KEYS,'managed series');entry=entries[s['instrumentId']]

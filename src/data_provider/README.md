@@ -394,6 +394,16 @@ ownership at the actual saved prefix minutes, using each prefix's supplying
 acquisition calendar and `min(bucketEnd, frozenNow)`. A later notice or an eligible
 subinterval with no observed minute cannot change that requirement. Unfetched
 prefixes retain their original clock; coverage and reference readiness stay separate.
+Updates compare retained and proposed required-date sets before deciding no-op,
+including when both sets have daily rows or daily history is disabled. A refetched
+prefix can therefore publish a changed requirement when its acquisition clock
+passes a previously declared notice. An unchanged requirement and otherwise equal
+semantic data still preserve no-op bytes; clock advancement alone is insufficient.
+Reference calculation resolves only the calendars supplying current prefixes,
+groups prefixes by supplier and releases each expanded historical calendar before
+resolving the next. It keeps no roster-wide decoded calendar cache. Opening full
+verification still validates all historical acquisitions; this does not promise
+zero calendar parsing for an update without prefixes.
 
 ### Managed evidence, updates and failure recovery
 
@@ -485,6 +495,10 @@ Every saved retrieval receipt must match its recorded operation and successful
 attempt, including unchanged-sibling rechecks omitted from retained acquisitions.
 Identical successful receipts may be referenced by multiple ranges. This provenance
 check grants no market-history authority to unreferenced samples or prefixes.
+The matching attempt must explicitly have succeeded with integer status 200 and
+no error. Receipt fields and nested query values match in type as well as value;
+boolean/integer and integer/float aliases do not establish equality. Failed or
+retried attempts without successful source receipts remain legitimate history.
 
 Scratch is logical file bytes for current staged files plus root ownership records.
 Pre-write accounting includes eight-byte page framing, gzip headers/trailers, Parquet
@@ -496,6 +510,13 @@ Absent-root admission includes all known distinct pin bytes alongside bounded
 journal/identity and evidence framing costs. Identical digest destinations are
 charged once; each input is still revalidated before staging. Admission covers
 fixed initial costs, not the unknown cost of completing the network operation.
+Staging reads each input into one buffer bounded by its admitted length plus a
+one-byte overflow probe, validates exact length and SHA-256, reserves its length
+and writes those same bytes. It never reopens the input between validation and
+copy. Every referenced path is checked, including equal-digest duplicates; only
+the staged destination and its charge are deduplicated. A caller save after capture
+does not change the already validated snapshot. Each buffer is released before
+processing the next input.
 
 Real transport uses one isolated, no-site, short-lived stdlib resolver per operation,
 supervised through the actual base-Python handle. Its output is drained while running,

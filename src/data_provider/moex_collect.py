@@ -352,15 +352,20 @@ def retained_samples(series,records,bodies):
 
 def reference_dates(frame,prefixes,acquisitions,calendar_for):
     """Physical ownership plus actually observed eligible minutes at their retained clock."""
-    dates=set(frame.tradingDate);calendars={}
+    dates=set(frame.tradingDate);suppliers={}
     for key,minutes in prefixes.items():
         stamp=int(key)
         acquisition=next(ac for ac in reversed(acquisitions) if ac['start']<=stamp<ac['end'])
         ident=acquisition['calendarSource']
-        if ident not in calendars:calendars[ident]=calendar_for(ident)
-        cutoff=min(stamp+meta.STEP,acquisition['frozenNow'])
-        parts=calendar.segments(calendar.snapshot({'calendar':calendars[ident]},cutoff),[],stamp,stamp+meta.STEP)
-        dates.update(p['tradingDate'] for p in parts if p['eligible'] and any(p['start']<=m[0]<p['end'] for m in minutes))
+        suppliers.setdefault(ident,[]).append((stamp,minutes,acquisition['frozenNow']))
+    for ident,buckets in suppliers.items():
+        value=calendar_for(ident)
+        for stamp,minutes,frozen_now in buckets:
+            cutoff=min(stamp+meta.STEP,frozen_now)
+            parts=calendar.segments(calendar.snapshot({'calendar':value},cutoff),[],stamp,stamp+meta.STEP)
+            dates.update(p['tradingDate'] for p in parts if p['eligible'] and any(p['start']<=m[0]<p['end'] for m in minutes))
+            del parts
+        del value
     return dates
 
 
@@ -383,7 +388,7 @@ def historical_overlap(old,frame,rebuilt,cov,runs,start,end):
             meta.require(all(c['counts'][key]==d['counts'][key] for key in keys),'retained per-bucket facts changed','source_conflict')
 
 
-def _build_series(root,stage,entry,raw_calendar,local_ids,evidence,client,old,old_entry,daily_policy,check,prior_samples,prior_calendars):
+def _build_series(root,stage,entry,raw_calendar,local_ids,evidence,client,old,old_entry,daily_policy,check,prior_samples,calendar_for):
     import pandas as pd
     ids=[]
     def receive(role,raw,receipt,details):
@@ -407,6 +412,7 @@ def _build_series(root,stage,entry,raw_calendar,local_ids,evidence,client,old,ol
     cal_id=receive('calendar',meta.canonical(value),None,dict(instrumentId=ident))
     fixed_ids=list(ids)
     frame=data.read_prices(root/old_entry['prices']) if old else data.canonical_rows(pd.DataFrame(columns=data.COLUMNS))
+    retained_dates=reference_dates(frame,old['prefixes'],old['acquisitions'],calendar_for) if old else set()
     coverage=deepcopy(old['coverage']) if old else []
     acquisitions=deepcopy(old['acquisitions']) if old else []
     prefixes=deepcopy(old['prefixes']) if old else {}
@@ -467,6 +473,8 @@ def _build_series(root,stage,entry,raw_calendar,local_ids,evidence,client,old,ol
             operation=evidence.opid,policy=evidence.policy))
         # Exact ordinary page bodies are scratch, not a permanent minute archive.
         (stage/'pages.bin').unlink()
+    observed_dates=reference_dates(frame,prefixes,acquisitions,lambda source:value if source==cal_id else calendar_for(source))
+    changed|=observed_dates!=retained_dates
     if old and not changed:return None
     card['financial']=dict(availability='referenceOnly' if daily_policy and any(v is not None for v in daily.values()) else 'unavailable',
         references=[managed.STATE+'#'+ident+'/dailyRows'] if daily_policy else [])
@@ -475,7 +483,6 @@ def _build_series(root,stage,entry,raw_calendar,local_ids,evidence,client,old,ol
     meta.require(len(assurance['sourceRefs'])<=128,'retained acquisition limit','resource_limit')
     context=dict(calendar=value,coverage=coverage,assurance=assurance)
     output,members=_write_managed(stage,card,context,frame,check)
-    observed_dates=reference_dates(frame,prefixes,acquisitions,lambda ident:value if ident==cal_id else prior_calendars[ident])
     reference_complete=not daily_policy or all(daily.get(day) is not None for day in observed_dates)
     counts=diagnostic_counts(diagnostics,overfetch)
     result=dict(instrumentId=ident,card=card,calendar=value,start=entry['start'],end=entry['end'],rows=len(frame),coverage=coverage,counts=counts,
@@ -501,15 +508,11 @@ def _operate(request_path,root,*,initial,transport=None,clock=None,progress=None
         base=None;old_state=None
         if not initial:base,old_state,_=managed._verify(root,meta.read_json(root/'manifest.json'))
         old_series={s['instrumentId']:s for s in old_state['instruments']} if old_state else {}
-        prior_samples={};prior_calendars={}
+        prior_samples={};records={};bodies={}
         if old_state:
             records,bodies=managed.read_evidence(root/managed.EVIDENCE)
             prior_samples={s['instrumentId']:retained_samples(s,records,bodies) for s in old_state['instruments']}
-            for s in old_state['instruments']:
-                for ac in s['acquisitions']:
-                    ident=ac['calendarSource']
-                    if ident not in prior_calendars:prior_calendars[ident]=json.loads(bodies[records[ident]['body']])
-            del records,bodies
+        def calendar_for(ident):return json.loads(bodies[records[ident]['body']])
         meta.require(set(old_series)<=set(requested),'cannot drop existing series')
         policy=request['evidencePolicy']['dailyHistory']
         if old_state:meta.require(old_state['dailyHistory']==policy,'daily-history policy is frozen')
@@ -526,16 +529,18 @@ def _operate(request_path,root,*,initial,transport=None,clock=None,progress=None
             (stage/'pins').mkdir()
             for name,info in files.items():
                 source=meta.safe_path(name)
-                meta.require(managed.blob(source)==info,'input changed before staging')
+                with source.open('rb') as stream:raw=stream.read(info['bytes']+1)
+                meta.require(len(raw)==info['bytes'] and hashlib.sha256(raw).hexdigest()==info['sha256'],'input changed before staging')
                 target=stage/'pins'/info['sha256']
                 if not target.exists():
-                    space(info['bytes']);target.write_bytes(source.read_bytes())
+                    space(len(raw));target.write_bytes(raw)
+                del raw
             local_ids={name:evidence.source('local',(stage/'pins'/files[path]['sha256']).read_bytes(),None,dict(name=name)) for name,path in local.items()}
             result_entries={e['instrumentId']:e for e in base['instruments']} if base else {}
             members=dict(base['members']) if base else {};result_series=dict(old_series);changed=False
             for ident,entry in sorted(requested.items()):
                 raw=(stage/'pins'/files[entry['calendarFile']]['sha256']).read_bytes()
-                output=_build_series(root,stage,entry,raw,local_ids,evidence,client,old_series.get(ident),result_entries.get(ident),policy,space,prior_samples.get(ident,{}),prior_calendars)
+                output=_build_series(root,stage,entry,raw,local_ids,evidence,client,old_series.get(ident),result_entries.get(ident),policy,space,prior_samples.get(ident,{}),calendar_for)
                 managed._checkpoint(_failpoint,'seriesStaged',check)
                 if output:
                     written,hashes,series=output;result_entries[ident]=written;members.update(hashes);result_series[ident]=series;changed=True

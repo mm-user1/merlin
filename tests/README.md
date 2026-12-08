@@ -61,11 +61,17 @@ that denies DNS/socket access itself; parent monkey-patching cannot constrain a
 fresh interpreter. Socket/TLS spies check numeric connect and original host identity.
 The stalled-child check allows 0.5 seconds of scheduling/reap tolerance beyond its
 0.8-second budget and requires no surviving child. These are offline tests.
-Also include `test_moex_collector_followup2.py`: historical unsampled prefixes after
+Also include `test_moex_collector_integrity.py`: historical unsampled prefixes after
 maturation, per-bucket prefix diagnostics, observed daily-reference ownership and
 retained cutoffs, changed/no-op pre-commit stage residue, distinct fixed pin costs,
 and all retrieval-to-operation bindings. Positive controls retain shared successful
 receipts, non-authoritative samples, legal append and unfetched prefix clocks.
+This permanent integrity module retains the original 49 cases and adds required-date
+changes before no-op (including unchanged completeness), successful exactly typed
+receipt joins, bounded same-buffer pin staging and on-demand supplier lifetimes.
+Small synthetic probes measure actual read sizes, staged bytes, decode calls and
+expanded-object retention; they do not claim an OOM reproduction or comprehensive
+peak-memory bound. The older `test_moex_collector_followup.py` remains separate.
 
 For this collector, run the shared provider group with both
 `test_pattern_lab_collector.py` **and** `test_pattern_lab_recovery.py`, plus provider,

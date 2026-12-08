@@ -249,3 +249,256 @@ def test_successful_retrieval_can_be_referenced_by_two_ranges(tmp_path):
     records,_=managed.read_evidence(root/managed.EVIDENCE)
     assert {records[i]['role'] for i in common}=={'card','borders','calendar'}
     assert managed.verify(root)['integrity']=='verified'
+
+
+def reference_transfer(tmp_path,present,daily=True):
+    from urllib.parse import parse_qs,urlsplit
+    end=T+STEP;switch=T+180000
+    def day(first,second):
+        return revisions(source(count=0,scope=None,complete=False),
+            [(T-1,False,[first]),(switch,False,[second])])['context']['calendar']
+    earlier=phase(T,end);later=phase(end,end+STEP)
+    calendar=day(earlier,later);other=day(later,earlier)['dates'][0]
+    other['tradingDate']='2020-01-02';calendar['dates'].append(other)
+    req=request(tmp_path/'input',end=end,calendar=calendar,daily=daily)
+    venue=Transport([minute(T,7)])
+    def transport(url,*args):
+        uri=urlsplit(url)
+        if '/history/' in uri.path:venue.daily=parse_qs(uri.query)['from'][0] in present
+        return venue(url,*args)
+    return req,transport,switch
+
+
+@pytest.mark.parametrize('present',[(),('2020-01-01',),('2020-01-02',),('2020-01-01','2020-01-02')])
+@pytest.mark.parametrize('offset',[0,1])
+def test_required_date_transfer_is_meaningful_before_noop(tmp_path,present,offset):
+    req,transport,switch=reference_transfer(tmp_path,present);root=tmp_path/'pack'
+    initial=collect.collect(req,root,transport=transport,clock=Clock(T+120000));before=authoritative(root)
+    unchanged=collect.update(req,root,transport=transport,clock=Clock(switch-1))
+    assert unchanged['noOp'] and authoritative(root)==before
+    assert initial['references']==unchanged['references']==('complete' if '2020-01-01' in present else 'incomplete')
+    updated=collect.update(req,root,transport=transport,clock=Clock(switch+offset))
+    fresh=collect.collect(req,tmp_path/'fresh',transport=transport,clock=Clock(switch+offset))
+    assert not updated['noOp'] and updated['generationId']!=initial['generationId']
+    assert updated['references']==fresh['references']==managed.verify(root)['references']==('complete' if '2020-01-02' in present else 'incomplete')
+    assert updated['coverage']==fresh['coverage']=='incomplete'
+    saved=read(root/managed.STATE)['instruments'][0]
+    assert saved['acquisitions'][-1]['frozenNow']==switch+offset
+    before=authoritative(root);again=collect.update(req,root,transport=transport,clock=Clock(switch+offset+1))
+    assert again['noOp'] and authoritative(root)==before
+
+
+def test_disabled_history_still_persists_required_date_change(tmp_path):
+    req,transport,switch=reference_transfer(tmp_path,(),daily=False);root=tmp_path/'pack'
+    collect.collect(req,root,transport=transport,clock=Clock(T+120000))
+    result=collect.update(req,root,transport=transport,clock=Clock(switch))
+    assert not result['noOp'] and result['references']=='complete'
+    assert read(root/managed.STATE)['instruments'][0]['dailyRows']=={}
+    assert managed.verify(root)['references']=='complete'
+    assert collect.update(req,root,transport=transport,clock=Clock(switch+1))['noOp']
+
+
+def test_reference_change_failure_preserves_base_before_commit(tmp_path):
+    req,transport,switch=reference_transfer(tmp_path,('2020-01-01',));root=tmp_path/'pack'
+    collect.collect(req,root,transport=transport,clock=Clock(T+120000));before=authoritative(root);receipts=set(root.glob('.moex-success-*'))
+    class Stop(Exception):pass
+    def fail(name):
+        if name=='phaseTemporary':raise Stop()
+    with pytest.raises(Stop):collect.update(req,root,transport=transport,clock=Clock(switch),_failpoint=fail)
+    assert read(root/managed.JOURNAL)['phase']=='staging' and authoritative(root)==before and set(root.glob('.moex-success-*'))==receipts
+    managed.abort(root);assert managed.verify(root)['references']=='complete'
+
+
+@pytest.mark.parametrize('kind',['failed','retry','flagInt','statusFloat','attemptFloat','clockFloat','queryFloat','queryBool','queryList','urlList','pathList','retryList'])
+def test_receipt_only_success_requires_exact_supported_types(tmp_path,kind):
+    root,state,ident,record=siblings(tmp_path);opid=ident.split(':')[1]
+    if kind in ('failed','retry'):
+        next(r for r in state['operations'][opid]['attempts'] if r['attempt']==record['receipt']['attempt'])['retry']=kind
+        reseal(root,state)
+    # Card receipts have a string query; use an unreferenced candle receipt for
+    # numeric query aliases so its recorded URL remains equal after stringifying.
+    if kind in ('queryFloat','queryBool'):
+        records,_=managed.read_evidence(root/managed.EVIDENCE)
+        referenced={i for s in state['instruments'] for ac in s['acquisitions'] for i in ac['sources']}
+        ident=next(i for i,r in records.items() if i.split(':')[1]==opid and i not in referenced and r['role']=='candles' and r['receipt']['query']['start']==0)
+    def mutate(records):
+        receipt=next(r for r in records if r.get('id')==ident)['receipt']
+        if kind in ('failed','retry'):receipt['retry']=kind
+        elif kind=='flagInt':receipt['errorTruncated']=0
+        elif kind=='statusFloat':receipt['status']=200.0
+        elif kind=='attemptFloat':receipt['attempt']=float(receipt['attempt'])
+        elif kind=='clockFloat':receipt['retrievedAt']=float(receipt['retrievedAt'])
+        elif kind=='queryFloat':receipt['query']['start']=0.0
+        elif kind=='queryBool':receipt['query']['start']=False
+        elif kind=='queryList':receipt['query']=[]
+        elif kind=='urlList':receipt['url']=[]
+        elif kind=='pathList':receipt['path']=[]
+        else:receipt['retry']=[]
+    reseal_evidence(root,mutate)
+    with pytest.raises(DataError,match='receipt|attempt|retrieval clock'):managed.verify(root)
+
+
+def pin_snapshot_probe(tmp_path,monkeypatch,mode,change,duplicate=False):
+    """Observe actual bounded input read and staged bytes, not a hash-call count."""
+    req=request(tmp_path/'input',end=T+STEP);root=tmp_path/'pack';before={};receipts=set()
+    if mode=='update':
+        collect.collect(req,root,transport=Transport([minute(T,7)]),clock=Clock());before=authoritative(root);receipts=set(root.glob('.moex-success-*'))
+    config=read(req);notice=(req.parent/'notice.txt').resolve();original=notice.read_bytes()
+    if duplicate:
+        other=req.parent/'same.txt';other.write_bytes(original);config['evidencePolicy']['calendarEvidence'][1]['path']='same.txt';req.write_bytes(meta.canonical(config));notice=other.resolve()
+    digest=hashlib.sha256(original).hexdigest();active=False;reads=[];staged=[]
+    original_open=Path.open
+    class ReadOnce:
+        def __init__(self,stream):self.stream=stream
+        def __enter__(self):return self
+        def __exit__(self,*args):self.stream.close()
+        def read(self,size=-1):
+            assert size==len(original)+1,'staging read must be admitted length plus overflow probe'
+            raw=self.stream.read(size);reads.append(dict(requested=size,returned=len(raw)))
+            if change=='after':
+                # Close the input first: an ordinary caller can now save it.
+                self.stream.close()
+                with original_open(notice,'wb') as out:out.write(b'z'*len(original))
+            return raw
+    def open_spy(path,*args,**kwargs):
+        stream=original_open(path,*args,**kwargs)
+        return ReadOnce(stream) if active and path.resolve()==notice and (args[0] if args else kwargs.get('mode','r'))=='rb' else stream
+    def checkpoint(name):
+        nonlocal active
+        if name=='stageCreated':
+            if change in ('same','short','oversized'):
+                replacement=b'z'*(len(original) if change=='same' else len(original)-1 if change=='short' else 1024*1024)
+                with original_open(notice,'wb') as out:out.write(replacement)
+            active=True
+        elif name=='seriesStaged':
+            path=next(root.glob('.moex-stage-*'))/'pins'/digest
+            staged.append(path.read_bytes());assert staged[-1]==original
+            assert len(list(path.parent.glob(digest)))==1
+    venue=Transport([minute(T,7)]);operation=collect.collect if mode=='initial' else collect.update
+    monkeypatch.setattr(Path,'open',open_spy)
+    if change in ('same','short','oversized'):
+        with pytest.raises(DataError,match='input changed before staging'):operation(req,root,transport=venue,clock=Clock(),_failpoint=checkpoint)
+        assert not venue.calls and reads and not staged
+        assert read(root/managed.JOURNAL)['phase']=='staging'
+        assert set(root.glob('.moex-success-*'))==receipts
+        if before:assert authoritative(root)==before
+        else:assert not (root/'manifest.json').exists() and not (root/'prices').exists()
+        pin=next(root.glob('.moex-stage-*'))/'pins'/digest
+        assert (pin.read_bytes()==original) if duplicate else not pin.exists()
+        managed.abort(root)
+        if mode=='update':assert managed.verify(root)['integrity']=='verified'
+    else:
+        result=operation(req,root,transport=venue,clock=Clock(),_failpoint=checkpoint)
+        assert staged==[original] and result['integrity']=='verified' and managed.verify(root)['integrity']=='verified'
+        if mode=='update':assert result['noOp'] and authoritative(root)==before
+        if mode=='initial':
+            records,bodies=managed.read_evidence(root/managed.EVIDENCE)
+            assert any(r['role']=='local' and bodies[r['body']]==original for r in records.values())
+    assert len(reads)==1
+    return dict(mode=mode,change=change,duplicate=duplicate,reads=reads,stagedMatches=bool(staged),oldBytesPreserved=not before or authoritative(root)==before)
+
+
+@pytest.mark.parametrize('mode',['initial','update'])
+@pytest.mark.parametrize('change',['same','short','oversized','after','unchanged'])
+@pytest.mark.parametrize('duplicate',[False,True])
+def test_staged_pin_is_the_same_bounded_validated_snapshot(tmp_path,monkeypatch,mode,change,duplicate):
+    pin_snapshot_probe(tmp_path,monkeypatch,mode,change,duplicate)
+
+
+def calendar_supplier_probe():
+    """Count actual expanded supplier lifetimes; small fixture, not peak RAM proof."""
+    import weakref
+    import pandas as pd
+    living=[];resolved=[];peaks=[]
+    class Expanded(dict):pass
+    calendars={}
+    for ident,day in [('a','2020-01-01'),('b','2020-01-02'),('c','2020-01-03'),('unused','2020-01-04')]:
+        value=cal(T+4*STEP);value['dates'][0]['tradingDate']=day;calendars[ident]=meta.canonical(value)
+    def resolve(ident):
+        assert not any(ref() is not None for ref in living),'previous expanded supplier retained'
+        value=Expanded(json.loads(calendars[ident]));living.append(weakref.ref(value));resolved.append(ident)
+        peaks.append(sum(ref() is not None for ref in living));return value
+    acquisitions=[dict(start=T,end=T+3*STEP,calendarSource='unused',frozenNow=T+60000),
+        dict(start=T,end=T+2*STEP,calendarSource='a',frozenNow=T+60000),
+        dict(start=T+2*STEP,end=T+3*STEP,calendarSource='b',frozenNow=T+2*STEP+60000)]
+    prefixes={str(T+i*STEP):[[T+i*STEP,10,11,9,10,1]] for i in range(3)}
+    frame=pd.DataFrame({'tradingDate':['2020-01-05']})
+    dates=collect.reference_dates(frame,prefixes,acquisitions,resolve)
+    assert dates=={'2020-01-01','2020-01-02','2020-01-05'} and resolved==['a','b']
+    other=collect.reference_dates(frame,{str(T):prefixes[str(T)]},[dict(start=T,end=T+STEP,calendarSource='c',frozenNow=T+60000)],resolve)
+    assert other=={'2020-01-03','2020-01-05'} and resolved==['a','b','c']
+    assert not any(ref() is not None for ref in living)
+    return dict(resolved=resolved,maximumLiveExpandedSuppliers=max(peaks),firstDates=sorted(dates),secondDates=sorted(other),unusedExpanded=False)
+
+
+def test_reference_supplier_expansion_is_on_demand_and_released():
+    calendar_supplier_probe()
+
+
+def zero_prefix_probe(tmp_path,monkeypatch):
+    root,state,_,_=siblings(tmp_path);assert len(state['instruments'])==2 and all(not s['prefixes'] for s in state['instruments'])
+    records,bodies=managed.read_evidence(root/managed.EVIDENCE)
+    historical={bodies[records[ac['calendarSource']]['body']] for s in state['instruments'] for ac in s['acquisitions']}
+    decode=json.loads;verify=managed._verify;reference=collect.reference_dates;depth=0;expanded=[];calls=[]
+    def verifying(*args,**kwargs):
+        nonlocal depth
+        depth+=1
+        try:return verify(*args,**kwargs)
+        finally:depth-=1
+    def decoding(raw,*args,**kwargs):
+        if type(raw) is bytes and raw in historical and not depth:expanded.append(len(raw))
+        return decode(raw,*args,**kwargs)
+    def calculating(frame,prefixes,acquisitions,resolve):
+        calls.append(dict(verifier=bool(depth),prefixes=len(prefixes)))
+        return reference(frame,prefixes,acquisitions,resolve)
+    monkeypatch.setattr(managed,'_verify',verifying);monkeypatch.setattr(json,'loads',decoding);monkeypatch.setattr(collect,'reference_dates',calculating)
+    first,second=Transport([minute(T,7)]),Transport([minute(T,3)]);second.card['secId']='SiM0'
+    result=collect.update(tmp_path/'input/request.json',root,transport=lambda url,*a:(second if 'SiM0' in url else first)(url,*a),clock=Clock())
+    assert result['noOp'] and managed.verify(root)['integrity']=='verified' and not expanded
+    assert any(not r['verifier'] for r in calls) and any(r['verifier'] for r in calls)
+    return dict(series=2,currentPrefixes=0,extraHistoricalDecodes=len(expanded),helperCalls=calls,noOp=result['noOp'])
+
+
+def test_zero_prefix_update_has_no_eager_historical_calendar_expansion(tmp_path,monkeypatch):
+    zero_prefix_probe(tmp_path,monkeypatch)
+
+
+def test_unfetched_prefix_suppliers_survive_changed_sibling_and_release(tmp_path,monkeypatch):
+    import weakref
+    end=T+21*collect.DAY;tail=end-STEP
+    calendar=cal(end);first=calendar['dates'][0]
+    first['revisions'][0]['components']=[phase(T,T+STEP)]
+    second=deepcopy(first);second['tradingDate']='2020-01-02';second['revisions'][0]['components']=[phase(tail,end)]
+    # Use incomplete date scopes: the intervals are owned but intervening time
+    # is intentionally unresolved rather than closed-empty history.
+    for day in (first,second):
+        day['revisions'][0]['dateScope']=None;day['revisions'][0]['complete']=False
+    calendar['dates']=[first,second]
+    req=request(tmp_path/'input',end=end,calendar=calendar);root=tmp_path/'pack'
+    rows=[minute(T,7),minute(tail,3)];venue=Transport(rows);venue.borders=None
+    collect.collect(req,root,transport=venue,clock=Clock(T+120000))
+    for offset in (60000,120000):
+        rows.append(minute(tail+offset,0));venue=Transport(rows);venue.borders=None
+        result=collect.update(req,root,transport=venue,clock=Clock(end-60000));assert not result['noOp']
+    saved=read(root/managed.STATE)['instruments'][0];assert len(saved['acquisitions'])==3
+    initial,middle,last=[a['calendarSource'] for a in saved['acquisitions']]
+    real=collect.reference_dates;observations=[];living=[]
+    class Expanded(dict):pass
+    def inspect(frame,prefixes,acquisitions,resolve):
+        resolved=[]
+        def supplier(ident):
+            assert not any(ref() is not None for ref in living)
+            value=Expanded(resolve(ident));living.append(weakref.ref(value));resolved.append(ident);return value
+        dates=real(frame,prefixes,acquisitions,supplier)
+        assert not any(ref() is not None for ref in living)
+        observations.append(dict(resolved=resolved,dates=dates,prefixes=set(prefixes)))
+        return dates
+    monkeypatch.setattr(collect,'reference_dates',inspect)
+    config=read(req);config['instruments'].append(dict(config['instruments'][0],secId='SiM0'));req.write_bytes(meta.canonical(config))
+    sibling=Transport([minute(T,5)]);sibling.card['secId']='SiM0';sibling.borders=None
+    result=collect.update(req,root,transport=lambda url,*a:(sibling if 'SiM0' in url else venue)(url,*a),clock=Clock(end-60000))
+    assert not result['noOp'] and managed.verify(root)['integrity']=='verified'
+    current=next(s for s in read(root/managed.STATE)['instruments'] if s['card']['secId']=='SiH0')
+    assert current==saved # Sibling changed; first series remained a true no-op.
+    retained=[r for r in observations if initial in r['resolved'] and last in r['resolved']]
+    assert retained and all(r['dates']=={'2020-01-01','2020-01-02'} and middle not in r['resolved'] and len(r['resolved'])==2 for r in retained)
