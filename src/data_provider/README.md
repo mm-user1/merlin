@@ -499,6 +499,11 @@ The matching attempt must explicitly have succeeded with integer status 200 and
 no error. Receipt fields and nested query values match in type as well as value;
 boolean/integer and integer/float aliases do not establish equality. Failed or
 retried attempts without successful source receipts remain legitimate history.
+Operation attempts and source receipts validate their closed field sets and exact
+types before URL/query parsing, interval construction or keyed lookup. Every attempt
+digest is null or lowercase SHA-256; a successful attempt requires a digest. A timeout
+before receiving a body may have a null digest, while a retried HTTP error body may
+have a valid digest. Malformed shapes and URL/query syntax yield `invalid_moex`.
 
 Scratch is logical file bytes for current staged files plus root ownership records.
 Pre-write accounting includes eight-byte page framing, gzip headers/trailers, Parquet
@@ -510,6 +515,9 @@ Absent-root admission includes all known distinct pin bytes alongside bounded
 journal/identity and evidence framing costs. Identical digest destinations are
 charged once; each input is still revalidated before staging. Admission covers
 fixed initial costs, not the unknown cost of completing the network operation.
+All declarations of one resolved input path must agree on admitted hash and length;
+conflicts yield `invalid_moex` before root or transaction creation. Identical repeated
+declarations preserve their named references, as do distinct paths with equal bytes.
 Staging reads each input into one buffer bounded by its admitted length plus a
 one-byte overflow probe, validates exact length and SHA-256, reserves its length
 and writes those same bytes. It never reopens the input between validation and
@@ -517,6 +525,9 @@ copy. Every referenced path is checked, including equal-digest duplicates; only
 the staged destination and its charge are deduplicated. A caller save after capture
 does not change the already validated snapshot. Each buffer is released before
 processing the next input.
+Filesystem failures at that bounded input open/read yield `member_integrity` and
+leave the transaction available for ordinary abort. Existing `unsafe_path` refusals
+remain in force; staging does not reopen, retry or automatically abort the input.
 
 Real transport uses one isolated, no-site, short-lived stdlib resolver per operation,
 supervised through the actual base-Python handle. Its output is drained while running,

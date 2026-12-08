@@ -502,3 +502,180 @@ def test_unfetched_prefix_suppliers_survive_changed_sibling_and_release(tmp_path
     assert current==saved # Sibling changed; first series remained a true no-op.
     retained=[r for r in observations if initial in r['resolved'] and last in r['resolved']]
     assert retained and all(r['dates']=={'2020-01-01','2020-01-02'} and middle not in r['resolved'] and len(r['resolved'])==2 for r in retained)
+
+
+@pytest.mark.parametrize('mode',['initial','update'])
+@pytest.mark.parametrize('spelling',['notice.txt','./notice.txt'])
+@pytest.mark.parametrize('interleaved',[False,True])
+def test_one_resolved_input_cannot_admit_conflicting_snapshots(tmp_path,monkeypatch,mode,spelling,interleaved):
+    req=request(tmp_path/'input',end=T+STEP);root=tmp_path/'pack'
+    if mode=='update':collect.collect(req,root,transport=Transport([minute(T)]),clock=Clock())
+    before=authoritative(root) if mode=='update' else None;receipts=set(root.glob('.moex-success-*'))
+    pin=req.parent/'notice.txt';first=pin.read_bytes();second=b'revised synthetic notice';config=read(req)
+    for row in config['evidencePolicy']['calendarEvidence'][1:]:row.update(path=spelling,sha256=hashlib.sha256(second).hexdigest())
+    req.write_bytes(meta.canonical(config));original=managed.blob;observed=[];checkpoints=[]
+    def observe(path):
+        value=original(path)
+        if Path(path).resolve()==pin.resolve():
+            observed.append(value['sha256'])
+            if interleaved and len(observed)==1:pin.write_bytes(second)
+        return value
+    def checkpoint(name):
+        checkpoints.append(name)
+        if name=='stageCreated':pin.write_bytes(first)
+    monkeypatch.setattr(managed,'blob',observe);venue=Transport([minute(T)])
+    with pytest.raises(DataError,match='conflicting declarations|input hash mismatch') as error:
+        (collect.collect if mode=='initial' else collect.update)(req,root,transport=venue,clock=Clock(),_failpoint=checkpoint)
+    assert error.value.error_code=='invalid_moex' and not venue.calls and not checkpoints
+    if interleaved:assert observed==[hashlib.sha256(first).hexdigest(),hashlib.sha256(second).hexdigest()]
+    assert set(root.glob('.moex-success-*'))==receipts
+    if mode=='initial':assert not root.exists()
+    else:assert authoritative(root)==before and not managed.pending(root) and managed.verify(root)['integrity']=='verified'
+
+
+@pytest.mark.parametrize('distinct',[False,True])
+def test_consistent_named_pins_preserve_each_declared_digest(tmp_path,distinct):
+    req=request(tmp_path/'input',end=T+STEP);root=tmp_path/'pack';config=read(req)
+    if distinct:
+        (req.parent/'same.txt').write_bytes((req.parent/'notice.txt').read_bytes())
+        config['evidencePolicy']['calendarEvidence'][1]['path']='same.txt';req.write_bytes(meta.canonical(config))
+    expected={r['id']:r['sha256'] for r in config['evidencePolicy']['calendarEvidence']};staged=[]
+    def inspect(name):
+        if name=='seriesStaged':staged.extend(p.name for p in (next(root.glob('.moex-stage-*'))/'pins').iterdir())
+    result=collect.collect(req,root,transport=Transport([minute(T)]),clock=Clock(),_failpoint=inspect)
+    records,bodies=managed.read_evidence(root/managed.EVIDENCE)
+    actual={r['details']['name']:hashlib.sha256(bodies[r['body']]).hexdigest() for r in records.values() if r['role']=='local'}
+    assert actual==expected and staged.count(next(iter(expected.values())))==1
+    assert result['integrity']==managed.verify(root)['integrity']=='verified'
+
+
+ATTEMPT_MUTATIONS=['rowList','rowNull','missingNumber','extraKey','urlList','urlNull','pathList','queryList','queryNull',
+    'queryValueList','queryBool','badUrl','badQuery','attemptBool','attemptFloat','clockBool','wireFloat','statusBool',
+    'digestList','digestUpper','digestShort','digestNull','errorList','outcomeList','truncatedInt']
+
+
+def malformed_attempt(row,kind):
+    if kind=='rowList':return []
+    if kind=='rowNull':return None
+    if kind=='missingNumber':del row['attempt']
+    elif kind=='extraKey':row['extra']=1
+    else:
+        fields={'urlList':('url',[]),'urlNull':('url',None),'pathList':('path',[]),'queryList':('query',[]),'queryNull':('query',None),
+            'queryValueList':('query',{'iss.meta':[]}),'queryBool':('query',{'iss.meta':False}),
+            'badUrl':('url','http://[invalid/iss/card.json'),'badQuery':('url',row['url'].split('?')[0]+'?missing_equality'),
+            'attemptBool':('attempt',True),'attemptFloat':('attempt',float(row['attempt'])),'clockBool':('retrievedAt',True),
+            'wireFloat':('wireBytes',float(row['wireBytes'])),'statusBool':('status',True),'digestList':('sha256',[]),
+            'digestUpper':('sha256','A'*64),'digestShort':('sha256','a'*63),'digestNull':('sha256',None),
+            'errorList':('error',[]),'outcomeList':('retry',[]),'truncatedInt':('errorTruncated',0)}
+        key,value=fields[kind];row[key]=value
+    return row
+
+
+@pytest.mark.parametrize('location',['operation','receipt'])
+@pytest.mark.parametrize('kind',ATTEMPT_MUTATIONS)
+def test_attempt_shapes_fail_through_provider_contract(tmp_path,location,kind):
+    root,state,ident,record=siblings(tmp_path);opid=ident.split(':')[1];number=record['receipt']['attempt']
+    assert managed.verify(root)['integrity']=='verified'
+    if location=='operation':
+        rows=state['operations'][opid]['attempts'];index=next(i for i,r in enumerate(rows) if r['attempt']==number)
+        rows[index]=malformed_attempt(rows[index],kind);reseal(root,state)
+    else:
+        def mutate(rows):
+            row=next(r for r in rows if r.get('id')==ident);row['receipt']=malformed_attempt(row['receipt'],kind)
+        reseal_evidence(root,mutate)
+    with pytest.raises(DataError,match='attempt|retrieval clock|wireBytes') as error:managed.verify(root)
+    assert error.value.error_code=='invalid_moex'
+
+
+def retry_pack(tmp_path,kind):
+    from data_provider import moex_iss as iss
+    req=request(tmp_path/'input',end=T+STEP);root=tmp_path/'pack';venue=Transport([minute(T)]);calls=0
+    def transient(url,*args):
+        nonlocal calls
+        calls+=1
+        if calls==1 or kind=='terminal':
+            if kind=='timeout':raise TimeoutError('synthetic timeout before body')
+            raw=b'retryable synthetic response';return iss.Response(url,503,{},[raw])
+        return venue(url,*args)
+    config=read(req);client=iss.Client(config['transport'],config['limits'],transport=transient,clock=Clock())
+    if kind=='terminal':
+        with pytest.raises(DataError,match='HTTP 503'):collect.collect(req,root,_client=client)
+        record=read(next(root.glob('.moex-stage-*'))/'attempts.json')
+        managed.validate_operation(record,record['operation'])
+        assert record['attempts'][-1]['retry']=='failed' and all(r['sha256']==hashlib.sha256(b'retryable synthetic response').hexdigest() for r in record['attempts'])
+        managed.abort(root);return root,record
+    collect.collect(req,root,_client=client);assert managed.verify(root)['integrity']=='verified'
+    state=read(root/managed.STATE);record=next(iter(state['operations'].values()));first=record['attempts'][0]
+    assert first['retry']=='retry' and record['attempts'][1]['retry']=='succeeded'
+    assert first['sha256']==(None if kind=='timeout' else hashlib.sha256(b'retryable synthetic response').hexdigest())
+    records,_=managed.read_evidence(root/managed.EVIDENCE)
+    assert first['attempt'] not in {r['receipt']['attempt'] for r in records.values() if r['receipt'] is not None}
+    return root,state
+
+
+@pytest.mark.parametrize('kind',['timeout','http503','terminal'])
+def test_real_client_retry_and_failure_digest_forms_are_preserved(tmp_path,kind):
+    retry_pack(tmp_path,kind)
+
+
+@pytest.mark.parametrize('digest',[[],{},True,0,'A'*64,'a'*63])
+def test_unreferenced_retry_digest_requires_nullable_hex(tmp_path,digest):
+    root,state=retry_pack(tmp_path,'timeout')
+    next(iter(state['operations'].values()))['attempts'][0]['sha256']=digest;reseal(root,state)
+    with pytest.raises(DataError,match='attempt digest') as error:managed.verify(root)
+    assert error.value.error_code=='invalid_moex'
+
+
+@pytest.mark.parametrize('field,value',[('attempts',True),('wireBytes',0.0),('decodedBytes',False),('elapsedSeconds',True),('elapsedSeconds',[]),('frozenNow',True)])
+def test_operation_counters_require_exact_numeric_types(tmp_path,field,value):
+    root,state,ident,_=siblings(tmp_path);state['operations'][ident.split(':')[1]]['counters'][field]=value;reseal(root,state)
+    with pytest.raises(DataError) as error:managed.verify(root)
+    assert error.value.error_code=='invalid_moex'
+
+
+def test_actual_cli_reports_provider_error_for_malformed_attempt(tmp_path):
+    from .test_moex_cli import cli
+    root,state,ident,record=siblings(tmp_path);rows=state['operations'][ident.split(':')[1]]['attempts']
+    rows[next(i for i,r in enumerate(rows) if r['attempt']==record['receipt']['attempt'])]=[];reseal(root,state)
+    code,status,stderr=cli(['verify','--data-root',root])
+    assert code==2 and status['errorCode']=='invalid_moex' and 'invalid_moex' in stderr
+
+
+@pytest.mark.parametrize('mode',['initial','update'])
+@pytest.mark.parametrize('failure',['missing','directory','readIO'])
+def test_bounded_staging_io_keeps_domain_error_and_ownership(tmp_path,monkeypatch,mode,failure):
+    req=request(tmp_path/'input',end=T+STEP);root=tmp_path/'pack';pin=req.parent/'notice.txt';saved=pin.with_suffix('.saved')
+    if mode=='update':collect.collect(req,root,transport=Transport([minute(T)]),clock=Clock())
+    before=authoritative(root) if mode=='update' else None;receipts=set(root.glob('.moex-success-*'));active=False;reads=[]
+    original=Path.open
+    class BrokenRead:
+        def __init__(self,stream):self.stream=stream
+        def __enter__(self):return self
+        def __exit__(self,*args):self.stream.close()
+        def read(self,size=-1):
+            reads.append(size);assert size==len(b'explicit synthetic notice')+1
+            raise OSError('synthetic bounded-read IO failure')
+    def opening(path,*args,**kwargs):
+        stream=original(path,*args,**kwargs)
+        if active and failure=='readIO' and path.resolve()==pin.resolve() and args and args[0]=='rb':return BrokenRead(stream)
+        return stream
+    def change(name):
+        nonlocal active
+        if name=='stageCreated':
+            if failure!='readIO':
+                pin.rename(saved)
+                if failure=='directory':pin.mkdir()
+            active=True
+    monkeypatch.setattr(Path,'open',opening);venue=Transport([minute(T)])
+    with pytest.raises(DataError,match='cannot read admitted input') as error:
+        (collect.collect if mode=='initial' else collect.update)(req,root,transport=venue,clock=Clock(),_failpoint=change)
+    assert error.value.error_code=='member_integrity' and not venue.calls and read(root/managed.JOURNAL)['phase']=='staging'
+    assert set(root.glob('.moex-success-*'))==receipts
+    if before:assert authoritative(root)==before
+    else:assert not (root/'manifest.json').exists()
+    active=False
+    if failure=='directory':pin.rmdir()
+    if failure!='readIO':saved.rename(pin)
+    else:assert len(reads)==1
+    managed.abort(root);assert not managed.pending(root)
+    if before:assert authoritative(root)==before and managed.verify(root)['integrity']=='verified'

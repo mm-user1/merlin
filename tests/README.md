@@ -72,6 +72,14 @@ receipt joins, bounded same-buffer pin staging and on-demand supplier lifetimes.
 Small synthetic probes measure actual read sizes, staged bytes, decode calls and
 expanded-object retention; they do not claim an OOM reproduction or comprehensive
 peak-memory bound. The older `test_moex_collector_followup.py` remains separate.
+All 94 pre-T02-4 integrity cases remain. Added cases cover conflicting resolved-path
+pins before transaction creation, named equal-digest controls, exact attempt/receipt
+shapes before parsing, nullable failed-attempt digests, real injected timeout/503
+retry histories, CLI `invalid_moex` exit 2, and bounded staging I/O domain errors
+with initial/update preservation and ordinary abort. T02-4 also reruns the original
+reviewer boundary probe and predecessor seven/three-case probes. Its supplemental
+runner explicitly selects only `--gates provenance boundaries archives`; retained
+calendar, resolver, arithmetic and capacity receipts are historical, not fresh passes.
 
 For this collector, run the shared provider group with both
 `test_pattern_lab_collector.py` **and** `test_pattern_lab_recovery.py`, plus provider,

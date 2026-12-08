@@ -78,6 +78,7 @@ def request_file(path, root, *, catalogue=False):
         meta.require(source.is_file() and source.stat().st_size<=16*iss.MIB,'input file limit','resource_limit')
         info=managed.blob(source);meta.require(info['sha256']==digest,'input hash mismatch')
         name=str(source.resolve())
+        meta.require(name not in files or files[name]==info,'conflicting declarations for resolved input path')
         if name not in files:total+=info['bytes'];files[name]=info
         meta.require(total<=64*iss.MIB,'aggregate input limit','resource_limit')
         return name
@@ -529,7 +530,9 @@ def _operate(request_path,root,*,initial,transport=None,clock=None,progress=None
             (stage/'pins').mkdir()
             for name,info in files.items():
                 source=meta.safe_path(name)
-                with source.open('rb') as stream:raw=stream.read(info['bytes']+1)
+                try:
+                    with source.open('rb') as stream:raw=stream.read(info['bytes']+1)
+                except OSError as exc:meta.fail(f'cannot read admitted input: {exc}','member_integrity')
                 meta.require(len(raw)==info['bytes'] and hashlib.sha256(raw).hexdigest()==info['sha256'],'input changed before staging')
                 target=stage/'pins'/info['sha256']
                 if not target.exists():

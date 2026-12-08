@@ -154,33 +154,43 @@ def validate_policy(policy):
     meta.require(policy['omissionAssumption']=='providerRelativeSparse','managed omission policy')
 
 
+def validate_attempt(r, max_response, *, scheme=None, receipt=False):
+    """The existing attempt shape, checked before any field indexing or URL use."""
+    meta.closed(r,'url path query attempt retrievedAt status wireBytes decodedBytes sha256 error retry errorTruncated','attempt')
+    meta.require(type(r['url']) is str and type(r['path']) is str and type(r['query']) is dict and
+        all(type(k) is str and type(v) in (str,int) for k,v in r['query'].items()),'attempt URL/query types')
+    meta.require(type(r['retry']) is str and r['retry'] in ('succeeded','retry','failed') and type(r['errorTruncated']) is bool,'attempt outcome')
+    meta.require(r['error'] is None or type(r['error']) is str and len(r['error'])<=1024,'attempt error text')
+    meta.require(r['sha256'] is None or type(r['sha256']) is str and re.fullmatch('[0-9a-f]{64}',r['sha256']),'attempt digest')
+    meta.require(r['status'] is None or type(r['status']) is int and 100<=r['status']<=599,'attempt status')
+    for key in ('wireBytes','decodedBytes'):meta.integer(r[key],key,0,max_response)
+    meta.integer(r['attempt'],'attempt',1,15000);meta.integer(r['retrievedAt'],'retrieval clock')
+    try:
+        url=urlsplit(r['url']);query=parse_qs(url.query,strict_parsing=True)
+    except ValueError as exc:meta.fail(f'attempt URL/query parsing: {exc}')
+    meta.require(url.scheme in ('http','https') and (scheme is None or url.scheme==scheme) and url.netloc=='iss.moex.com','attempt transport')
+    meta.require(url.path==r['path'] and not url.fragment and query=={k:[str(v)] for k,v in r['query'].items()},'attempt exact endpoint/query')
+    if r['retry']=='succeeded':meta.require(r['status']==200 and r['error'] is None and r['sha256'] is not None,'successful attempt outcome')
+    if receipt:
+        meta.require(r['retry']=='succeeded','successful source receipt required')
+        meta.require(r['url'].startswith(('http://iss.moex.com/iss/','https://iss.moex.com/iss/')),'receipt origin')
+
+
 def validate_operation(record,opid):
-    from . import moex_iss as iss
     meta.closed(record,'operation policy attemptStart attemptEnd attempts counters','operation record')
-    meta.require(record['operation']==opid and re.fullmatch('[0-9a-f]{32}',opid),'operation identity')
+    meta.require(type(opid) is str and type(record['operation']) is str and record['operation']==opid and re.fullmatch('[0-9a-f]{32}',opid),'operation identity')
     validate_policy(record['policy']);limits=record['policy']['limits']
     records=meta.sequence(record['attempts'],'operation attempts',15000)
     meta.integer(record['attemptStart'],'attempt start',0,15000);meta.integer(record['attemptEnd'],'attempt end',0,15000)
-    meta.require([r['attempt'] for r in records]==list(range(record['attemptStart']+1,record['attemptEnd']+1)),'operation attempt interval')
     for r in records:
-        meta.closed(r,'url path query attempt retrievedAt status wireBytes decodedBytes sha256 error retry errorTruncated','attempt')
-        meta.require(urlsplit(r['url']).scheme==record['policy']['transport']['scheme'] and urlsplit(r['url']).netloc=='iss.moex.com','attempt transport')
-        meta.require(r['retry'] in ('succeeded','retry','failed') and type(r['errorTruncated']) is bool,'attempt outcome')
-        meta.require(r['error'] is None or type(r['error']) is str and len(r['error'])<=1024,'attempt error text')
-        for key in ('wireBytes','decodedBytes'):meta.integer(r[key],key,0,limits['maxResponseBytes'])
-        meta.integer(r['attempt'],'attempt',1,15000)
-        url=urlsplit(r['url'])
-        meta.require(type(r['path']) is str and url.path==r['path'] and not url.fragment and type(r['query']) is dict and
-            all(type(k) is str and type(v) in (str,int) for k,v in r['query'].items()) and
-            parse_qs(url.query,strict_parsing=True)=={k:[str(v)] for k,v in r['query'].items()},'attempt exact endpoint/query')
-        if r['retry']=='succeeded':
-            meta.require(r['status']==200 and r['error'] is None and type(r['sha256']) is str and re.fullmatch('[0-9a-f]{64}',r['sha256']),'successful attempt outcome')
-        meta.require(r['status'] is None or type(r['status']) is int and 100<=r['status']<=599,'attempt status')
-        meta.integer(r['retrievedAt'],'retrieval clock')
+        validate_attempt(r,limits['maxResponseBytes'],scheme=record['policy']['transport']['scheme'])
+    meta.require([r['attempt'] for r in records]==list(range(record['attemptStart']+1,record['attemptEnd']+1)),'operation attempt interval')
     c=record['counters'];meta.closed(c,'attempts wireBytes decodedBytes elapsedSeconds frozenNow','operation counters')
-    meta.require(c['attempts']==len(records)<=limits['maxRequests'],'attempt count')
+    meta.integer(c['attempts'],'attempt count',0,limits['maxRequests'])
+    meta.require(c['attempts']==len(records),'attempt count')
     for key in ('wireBytes','decodedBytes'):
-        meta.require(c[key]==sum(r[key] for r in records)<=limits['maxTotalResponseBytes'],'attempt byte counters')
+        meta.integer(c[key],key,0,limits['maxTotalResponseBytes'])
+        meta.require(c[key]==sum(r[key] for r in records),'attempt byte counters')
     meta.require(type(c['elapsedSeconds']) in (int,float) and 0<=c['elapsedSeconds']<=limits['maxElapsedSeconds'],'operation elapsed limit')
     meta.integer(c['frozenNow'],'operation frozen time')
     meta.require(len(meta.canonical(record))<=meta.MAX_JSON,'operation record byte limit','resource_limit')
@@ -283,18 +293,7 @@ def read_evidence(path):
             receipt=record['receipt']
             if record['role'] in ('local','calendar','boundary','prefixes'):meta.require(receipt is None,'local source is not a retrieval')
             else:
-                meta.closed(receipt,'url path query attempt retrievedAt status wireBytes decodedBytes sha256 error retry errorTruncated','retrieval')
-                meta.require(type(receipt['status']) is int and receipt['status']==200 and receipt['error'] is None and receipt['retry']=='succeeded',
-                    'successful source receipt required')
-                meta.require(type(receipt['errorTruncated']) is bool and type(receipt['url']) is str and type(receipt['path']) is str and
-                    type(receipt['query']) is dict and all(type(k) is str and type(v) in (str,int) for k,v in receipt['query'].items()),'receipt field types')
-                meta.require(type(receipt['sha256']) is str and re.fullmatch('[0-9a-f]{64}',receipt['sha256']),'receipt digest')
-                for key in ('wireBytes','decodedBytes'):meta.integer(receipt[key],key,0,8*MIB)
-                meta.require(receipt['url'].startswith(('http://iss.moex.com/iss/','https://iss.moex.com/iss/')),'receipt origin')
-                url=urlsplit(receipt['url'])
-                meta.require(url.netloc=='iss.moex.com' and not url.fragment and url.path==receipt['path'] and
-                    parse_qs(url.query,strict_parsing=True)=={k:[str(v)] for k,v in receipt['query'].items()},'receipt exact query binding')
-                meta.integer(receipt['attempt'],'attempt',1,15000);meta.integer(receipt['retrievedAt'],'retrieval clock')
+                validate_attempt(receipt,8*MIB,receipt=True)
                 if record['body'] is not None:
                     meta.require(receipt['sha256']==record['body'] and receipt['decodedBytes']==len(bodies[record['body']]),'receipt payload binding')
             sources[record['id']]=record
