@@ -393,12 +393,17 @@ def _verify(root, manifest, resolve=None):
     meta.require(type(series) is list and 0<len(series)<=128 and [s['instrumentId'] for s in series]==sorted(e['instrumentId'] for e in manifest['instruments']),'state/manifest roster')
     entries={e['instrumentId']:e for e in manifest['instruments']}
     from .moex_collect import (validate_card_response, calendar_sources, coverage_status, calendar_facts, merge_coverage,
-        merge_diagnostics, diagnostic_counts, COUNT_KEYS, borders_response, ASSETS, _equivalent_daily, convert, minute_values, preserve_sample, historical_overlap)
+        merge_diagnostics, diagnostic_counts, COUNT_KEYS, borders_response, ASSETS, _equivalent_daily, convert, minute_values, preserve_sample, historical_overlap, reference_dates)
     from . import moex_iss as iss
     from .moex_iss import parse_json
     statuses=[]
     meta.require(type(state['operations']) is dict and 0<len(state['operations'])<=16384,'operation records')
     for opid,record in state['operations'].items():validate_operation(record,opid)
+    attempts={opid:{r['attempt']:r for r in record['attempts']} for opid,record in state['operations'].items()}
+    for ident,source in sources.items():
+        if source['receipt'] is not None:
+            meta.require(attempts.get(ident.split(':')[1],{}).get(source['receipt']['attempt'])==source['receipt'],
+                'source/operation attempt relationship')
     for s in series:
         meta.closed(s,SERIES_KEYS,'managed series');entry=entries[s['instrumentId']]
         meta.require(s['card']==entry['card'] and s['dailyHistory']==state['dailyHistory'],'managed card/policy')
@@ -435,12 +440,9 @@ def _verify(root, manifest, resolve=None):
             meta.require(acquisition['frozenNow']==op['counters']['frozenNow'],'acquisition operation cutoff')
             meta.integer(acquisition['overfetchMinutes'],'overfetch count',0,2_000_000)
             ids=acquisition['sources'];meta.require(type(ids) is list and len(ids)==len(set(ids)) and all(i in sources for i in ids),'missing retained range evidence')
-            attempts={r['attempt']:r for r in op['attempts']}
             for ident in ids:
                 record=sources[ident]
                 meta.require(ident.split(':')[1]==acquisition['operation'],'acquisition source operation')
-                if record['receipt'] is not None:
-                    meta.require(attempts.get(record['receipt']['attempt'])==record['receipt'],'source/operation attempt relationship')
             roles={sources[i]['role'] for i in ids}
             meta.require({'card','borders','candles','calendar'}<=roles,'incomplete range source chain')
             for role in ('card','borders','calendar','prefixes'):
@@ -487,8 +489,15 @@ def _verify(root, manifest, resolve=None):
                 cov=calendar.clipped(acquisition['coverage'],int(stamp),int(stamp)+meta.STEP,('state','reason'))
                 closed_prefix=cov and all(p['reason']=='calendarClosed' for p in cov) and int(stamp)+meta.STEP+120000>acquisition['frozenNow']
                 meta.require(closed_prefix or cov and all(p['state'] in ('unknown','partialTail') for p in cov),'withheld observation declared covered')
+                _,_,prefix_counts,_,_,_=convert(iter(minute_values(minutes)),raw_calendar,card,int(stamp),int(stamp)+meta.STEP,borders,acquisition['frozenNow'])
+                meta.require(all(prefix_counts[k]==at(int(stamp))[k] for k in COUNT_KEYS.split()),'prefix/count relationship')
                 if not closed_prefix:withheld+=len(minutes)
             meta.require(withheld==counts['withheldMinutes'],'missing withheld minute prefix')
+            for run in diagnostics:
+                if not run['counts']['observedMinutes']:continue
+                for stamp in range(run['start'],run['end'],meta.STEP):
+                    if run['counts']['withheldMinutes'] or (run['counts']['excludedMinutes'] and stamp+meta.STEP+120000>acquisition['frozenNow']):
+                        meta.require(str(stamp) in prefixes,'missing per-bucket minute prefix')
             samples=[sources[i] for i in ids if sources[i]['role']=='boundary']
             meta.require(len(samples)<=64,'boundary sample limit')
             seen_buckets=set()
@@ -572,10 +581,7 @@ def _verify(root, manifest, resolve=None):
         references=[STATE+'#'+s['instrumentId']+'/dailyRows'] if s['dailyHistory'] else []
         availability='referenceOnly' if any(v is not None for v in daily.values()) else 'unavailable'
         meta.require(s['card']['financial']==dict(availability=availability,references=references),'financial reference relationship')
-        observed_dates=set(frame.tradingDate)
-        for stamp in s['prefixes']:
-            a=int(stamp);parts=calendar.segments(calendar.snapshot({'calendar':s['calendar']},a+meta.STEP),[],a,a+meta.STEP)
-            observed_dates.update(p['tradingDate'] for p in parts if p['eligible'])
+        observed_dates=reference_dates(frame,s['prefixes'],s['acquisitions'],lambda ident:json.loads(bodies[sources[ident]['body']]))
         meta.require(s['referenceComplete']==(not s['dailyHistory'] or all(daily.get(day) is not None for day in observed_dates)),'reference availability relationship')
         # Physical rows may never occupy a withheld or calendar-closed bucket.
         starts=[p['start'] for p in s['coverage']];quarantine=0
@@ -848,6 +854,7 @@ def finish(root,doc,manifest,check,*,limit,record,callback=None,ownership_check=
         _checkpoint(callback,'phasePartial',check)
         stream.write(revision[middle:]);stream.flush();os.fsync(stream.raw.fileno())
     _checkpoint(callback,'phaseTemporary',check)
+    _stage_files(root,prospective)
     os.replace(stage/PHASE,root/JOURNAL);fsync_directory(root)
     ownership_check=ownership_check or check
     _checkpoint(callback,'applying',ownership_check)

@@ -389,6 +389,11 @@ evenings/weekends), exact identity/cursor checks and explicit missing rows. Miss
 references on observed eligible dates give incomplete availability; valid nulls stay
 null. Named values retain exact decimal tokens. CLOSE and SETTLEPRICE are distinct;
 there are no invented publication clocks or financial execution guarantees.
+Required reference dates combine established physical-row dates with eligible
+ownership at the actual saved prefix minutes, using each prefix's supplying
+acquisition calendar and `min(bucketEnd, frozenNow)`. A later notice or an eligible
+subinterval with no observed minute cannot change that requirement. Unfetched
+prefixes retain their original clock; coverage and reference readiness stay separate.
 
 ### Managed evidence, updates and failure recovery
 
@@ -463,6 +468,10 @@ offline recovery must roll forward without another deadline, network call or rec
 allocation. Applying abort returns exit 4 / `pending_update`. No-op retains every
 authoritative pack byte and adds its own receipt, even with a different allowed policy.
 Historical receipts consume disk and are not deleted automatically.
+The stage path/type/allowlist is checked after completion and phase preparation,
+including the last checkpoint before committing applying, and again at apply entry.
+Foreign files/directories are preserved; pre-commit refusal remains staging. An
+owner must remove their own residue before ordinary abort can proceed safely.
 
 Every acquisition links to an operation and its normalized transport/limits/omission
 policy. State and completion retain all issued attempts, including failed attempts
@@ -472,6 +481,10 @@ embeds the same record without a market journal. Records use actual canonical JS
 bytes, at most 16 MiB; errors have at most 1,024 characters and explicit truncation.
 An oversized required record refuses completion while staging. Failure diagnostics
 are retained when budget permits; otherwise the exception explains their omission.
+Every saved retrieval receipt must match its recorded operation and successful
+attempt, including unchanged-sibling rechecks omitted from retained acquisitions.
+Identical successful receipts may be referenced by multiple ranges. This provenance
+check grants no market-history authority to unreferenced samples or prefixes.
 
 Scratch is logical file bytes for current staged files plus root ownership records.
 Pre-write accounting includes eight-byte page framing, gzip headers/trailers, Parquet
@@ -479,6 +492,10 @@ footers, context temporaries and coexistence of completion/phase records. A mana
 capped output feeds the existing member serializer; fixture output is unchanged.
 Direct file stat is used because Windows directory enumeration can lag open writes.
 This cap does not measure filesystem allocation units or old completed receipts.
+Absent-root admission includes all known distinct pin bytes alongside bounded
+journal/identity and evidence framing costs. Identical digest destinations are
+charged once; each input is still revalidated before staging. Admission covers
+fixed initial costs, not the unknown cost of completing the network operation.
 
 Real transport uses one isolated, no-site, short-lived stdlib resolver per operation,
 supervised through the actual base-Python handle. Its output is drained while running,
@@ -498,6 +515,11 @@ counts are still checked per bucket on recheck. Hash-only pages cannot prove all
 discarded interior values offline. The managed assurance tuple is exact: provider
 `MOEX ISS RFUD minutes`, kind `providerRelativeReconstructed`, omission
 `providerRelativeSparse`, with overlap and tail checks true.
+Historical acquisition-referenced prefix payloads remain recheck constraints after
+maturation removes them from the current prefix map, even outside boundary samples.
+Every exact prefix is independently reconciled against its own bucket's observed,
+withheld and applicable eligible/ineligible/excluded facts, including unfinished
+closures; equal acquisition totals do not substitute for per-bucket agreement.
 
 Calendar contradictions examine every relevant notice clock through acquisition,
 including withdrawal followed by restoration, grouping simultaneous notices and

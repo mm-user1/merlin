@@ -344,7 +344,24 @@ def retained_samples(series,records,bodies):
             stamp=record['details']['bucket']
             result.setdefault(stamp,[]).append(dict(minutes=json.loads(bodies[record['body']]),
                 complete=record['details']['state'] not in ('unknown','partialTail') and stamp+meta.STEP+120000<=acquisition['frozenNow']))
+        prefix=records[acquisition['prefixSource']]
+        for stamp,minutes in json.loads(bodies[prefix['body']]).items():
+            result.setdefault(int(stamp),[]).append(dict(minutes=minutes,complete=False))
     return result
+
+
+def reference_dates(frame,prefixes,acquisitions,calendar_for):
+    """Physical ownership plus actually observed eligible minutes at their retained clock."""
+    dates=set(frame.tradingDate);calendars={}
+    for key,minutes in prefixes.items():
+        stamp=int(key)
+        acquisition=next(ac for ac in reversed(acquisitions) if ac['start']<=stamp<ac['end'])
+        ident=acquisition['calendarSource']
+        if ident not in calendars:calendars[ident]=calendar_for(ident)
+        cutoff=min(stamp+meta.STEP,acquisition['frozenNow'])
+        parts=calendar.segments(calendar.snapshot({'calendar':calendars[ident]},cutoff),[],stamp,stamp+meta.STEP)
+        dates.update(p['tradingDate'] for p in parts if p['eligible'] and any(p['start']<=m[0]<p['end'] for m in minutes))
+    return dates
 
 
 def historical_overlap(old,frame,rebuilt,cov,runs,start,end):
@@ -366,7 +383,7 @@ def historical_overlap(old,frame,rebuilt,cov,runs,start,end):
             meta.require(all(c['counts'][key]==d['counts'][key] for key in keys),'retained per-bucket facts changed','source_conflict')
 
 
-def _build_series(root,stage,entry,raw_calendar,local_ids,evidence,client,old,old_entry,daily_policy,check,prior_samples):
+def _build_series(root,stage,entry,raw_calendar,local_ids,evidence,client,old,old_entry,daily_policy,check,prior_samples,prior_calendars):
     import pandas as pd
     ids=[]
     def receive(role,raw,receipt,details):
@@ -458,10 +475,7 @@ def _build_series(root,stage,entry,raw_calendar,local_ids,evidence,client,old,ol
     meta.require(len(assurance['sourceRefs'])<=128,'retained acquisition limit','resource_limit')
     context=dict(calendar=value,coverage=coverage,assurance=assurance)
     output,members=_write_managed(stage,card,context,frame,check)
-    observed_dates=set(frame.tradingDate)
-    for stamp in prefixes:
-        a=int(stamp);parts=calendar.segments(calendar.snapshot({'calendar':value},a+meta.STEP),[],a,a+meta.STEP)
-        observed_dates.update(p['tradingDate'] for p in parts if p['eligible'])
+    observed_dates=reference_dates(frame,prefixes,acquisitions,lambda ident:value if ident==cal_id else prior_calendars[ident])
     reference_complete=not daily_policy or all(daily.get(day) is not None for day in observed_dates)
     counts=diagnostic_counts(diagnostics,overfetch)
     result=dict(instrumentId=ident,card=card,calendar=value,start=entry['start'],end=entry['end'],rows=len(frame),coverage=coverage,counts=counts,
@@ -479,17 +493,22 @@ def _operate(request_path,root,*,initial,transport=None,clock=None,progress=None
     if initial:
         meta.require(not root.exists(),'initial managed collect requires an absent root','existing_destination')
         initial_plan=managed.journal_plan(root,None,{},sorted(requested),input_hashes,operation_policy)
-        meta.require(len(meta.canonical(initial_plan))+18<=request['limits']['maxScratchBytes'],'initial journal/evidence reservation exceeds scratch budget','resource_limit')
+        pin_bytes=sum({info['sha256']:info['bytes'] for info in files.values()}.values())
+        meta.require(len(meta.canonical(initial_plan))+18+pin_bytes<=request['limits']['maxScratchBytes'],'initial journal/evidence/pins reservation exceeds scratch budget','resource_limit')
         root.mkdir(parents=True,exist_ok=False)
     with managed.guarded(root) as (root,check):
         if managed.pending(root):raise PendingError('MOEX transaction or unexplained collector residue')
         base=None;old_state=None
         if not initial:base,old_state,_=managed._verify(root,meta.read_json(root/'manifest.json'))
         old_series={s['instrumentId']:s for s in old_state['instruments']} if old_state else {}
-        prior_samples={}
+        prior_samples={};prior_calendars={}
         if old_state:
             records,bodies=managed.read_evidence(root/managed.EVIDENCE)
             prior_samples={s['instrumentId']:retained_samples(s,records,bodies) for s in old_state['instruments']}
+            for s in old_state['instruments']:
+                for ac in s['acquisitions']:
+                    ident=ac['calendarSource']
+                    if ident not in prior_calendars:prior_calendars[ident]=json.loads(bodies[records[ident]['body']])
             del records,bodies
         meta.require(set(old_series)<=set(requested),'cannot drop existing series')
         policy=request['evidencePolicy']['dailyHistory']
@@ -506,16 +525,17 @@ def _operate(request_path,root,*,initial,transport=None,clock=None,progress=None
         try:
             (stage/'pins').mkdir()
             for name,info in files.items():
-                space(info['bytes']);source=meta.safe_path(name)
+                source=meta.safe_path(name)
                 meta.require(managed.blob(source)==info,'input changed before staging')
                 target=stage/'pins'/info['sha256']
-                if not target.exists():target.write_bytes(source.read_bytes())
+                if not target.exists():
+                    space(info['bytes']);target.write_bytes(source.read_bytes())
             local_ids={name:evidence.source('local',(stage/'pins'/files[path]['sha256']).read_bytes(),None,dict(name=name)) for name,path in local.items()}
             result_entries={e['instrumentId']:e for e in base['instruments']} if base else {}
             members=dict(base['members']) if base else {};result_series=dict(old_series);changed=False
             for ident,entry in sorted(requested.items()):
                 raw=(stage/'pins'/files[entry['calendarFile']]['sha256']).read_bytes()
-                output=_build_series(root,stage,entry,raw,local_ids,evidence,client,old_series.get(ident),result_entries.get(ident),policy,space,prior_samples.get(ident,{}))
+                output=_build_series(root,stage,entry,raw,local_ids,evidence,client,old_series.get(ident),result_entries.get(ident),policy,space,prior_samples.get(ident,{}),prior_calendars)
                 managed._checkpoint(_failpoint,'seriesStaged',check)
                 if output:
                     written,hashes,series=output;result_entries[ident]=written;members.update(hashes);result_series[ident]=series;changed=True
