@@ -259,7 +259,12 @@ def _worker_main(settings: WorkerSettings, tasks, results) -> None:
             results.put(("started", job_id, os.getpid()))
             payload = pickle.loads(blob)
             del blob
-            if type(payload).__module__ == "tools.pattern_lab.account_study.job":
+            if type(payload).__module__ == "tools.pattern_lab.moex_accounts.job":
+                from ..moex_accounts.job import AccountJob as MoexAccountJob, run_account_job as run_moex_account_job
+                if type(payload) is not MoexAccountJob:
+                    raise PatternLabDataError("unsupported MOEX account worker payload")
+                result = run_moex_account_job(payload)
+            elif type(payload).__module__ == "tools.pattern_lab.account_study.job":
                 from ..account_study.job import AccountJob, run_account_job
                 if not isinstance(payload, AccountJob):
                     raise PatternLabDataError("unsupported account worker payload")

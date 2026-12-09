@@ -1,5 +1,12 @@
 # Pattern Lab research guide
 
+Single-series MXI RUB research account execution has a separate
+[MOEX account API](moex_accounts/README.md): guarded causal preparation, explicit
+tick/kopeck scenarios, independent ledger validation and the existing direct/spawn
+worker path. This does not add MOEX Configuration Study/Strategy Screen reports
+or change the crypto account policy. The API guide includes a bounded synthetic
+offline example, supported-prefix stopping and financial/calendar conventions.
+
 For sparse two-period native execution and exact monthly numerical evidence, see
 the [Strategy Screen backend](strategy_screen/README.md). Its `strategy-screen`,
 `strategy-screen-verify` and `strategy-screen-analyze` commands retain every

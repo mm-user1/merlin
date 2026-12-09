@@ -1,0 +1,168 @@
+# Single-series MXI research accounts
+
+This separate API executes one dated MOEX MXI series in RUB. It does not admit
+MOEX into Configuration Study, Strategy Screen, old crypto accounts or their
+reports. `src/moex_execution` contains the exact financial contract, executor and
+independent saved-ledger validator; this adapter handles guarded pack preparation
+and the existing worker pool. No broker cash settlement or live trading is modeled.
+
+## Python API and offline example
+
+Import Pattern Lab from the repository root (its existing bootstrap exposes `src`):
+
+```python
+from tools.pattern_lab.moex_accounts import prepare, AccountJob, run_jobs
+from moex_execution import execute, validate
+from tools.pattern_lab.configuration_study.codec import encode, decode
+
+account = prepare(pack_root, dated_instrument_id,
+                  start=start_ms, end=end_ms, warmupStart=warmup_ms,
+                  timeframeMinutes=5, policy=explicit_policy,
+                  decisions=explicit_decisions)
+results = run_jobs([AccountJob(account)], workers=2)
+result = results[0]
+packed, metadata = encode(result)
+assert validate(account, decode(packed, metadata))
+```
+
+Put spawned calls under `if __name__ == '__main__':` on Windows. The direct pure
+call is `execute(account)`; the typed job calls both execution and validation.
+`run_jobs` accepts one or two workers, lazily admits inputs before submitting,
+keeps at most two submitted/running/undrained jobs, and sorts results by input ID.
+The existing pool owns native-thread limits and teardown. No custom extensions
+are needed. Generic codec integrity is separate from independent financial
+validation and does not create an existing configuration-chunk document.
+
+`example.run_example(new_directory, workers=1)` publishes three synthetic rows
+into a new explicit directory and runs the standard long hand ledger: 7 contracts,
+1,330 RUB gross, 28 RUB fees, final 101,302 RUB. For example, in a small guarded
+script with an external task-owned temporary directory:
+
+```python
+from tools.pattern_lab.moex_accounts.example import run_example
+
+if __name__ == '__main__':
+    result = run_example(new_directory, workers=2)
+    print(result['diagnostic'])
+```
+
+The example's complete literal policy and decision are in [example.py](example.py).
+They are synthetic inputs, not recommended parameters or a Finam tariff.
+
+## Explicit input contract
+
+`policy` has exactly `capital`, `reserve`, `risk` (`numerator`, `denominator`),
+`tick`, `multiplier`, `supportedUntil`, `attribution`, `rules` and
+`unsupportedExecutionIntervals`. Supply money and prices as finite decimal
+strings or real scalars; no automatic fee/margin/risk/band defaults are provided.
+The card must be a dated MXI contract, with a supported interval strictly before
+the explicit pre-expiry boundary and within its listing/maturity dates. A real
+assignment must attribute an evidenced boundary or safe pre-expiry interval.
+The card's `unavailable`/`referenceOnly` financial classification stays provenance.
+
+Each rule has `effectiveAt`, `knownAt`, `longInitial`, `shortInitial`,
+`longMaintenance`, `shortMaintenance`, `fee`, `attribution`, `kind` (scenario or
+historical). Changes are aligned to 5m and known by their effective time; equal
+effective clocks conflict. Initial margin is positive; maintenance is nonnegative
+and no greater than initial margin. Missing required rules yield unavailable
+execution, rather than a default. Explicit restriction records contain `start`,
+`end`, `knownAt`, `reason`, `sourceRefs`. Such evidence is unsupported in this
+model, not a directional lock or liquidity simulation.
+
+Each decision has `id`, `targetId`, `originalRelease`, `emittedAt`, `direction`
+(1 or -1), `bandLow`, `bandHigh`, `stop`, `target`, `maxHoldingMs`, `formula`.
+Target IDs are `start:end` milliseconds, taken from the prepared reader's actual
+historical releases. One decision per target; unique emission clocks. A signal
+may originate later than its target release, but delivery must never relabel an
+old originating signal as newly released. External formula causality remains the
+caller's responsibility. All bands/brackets must be exactly tick-aligned.
+
+Prepared `moex.account-input.v1` is an immutable canonical bytes value, not a
+frozen wrapper around mutable arrays. Documents returned by `.document()` are
+fresh copies. Construction, restore and validation check the nonempty fixed
+implementation inventory. Tick/kopeck arithmetic uses Python integers; decimal
+normalization uses the shortest round-trip representation of provider float64
+values. There is no epsilon rounding. Prices <=10^12 ticks, money <=10^18 kopecks,
+quantity <=10^9, risk numerator/denominator <=10^9; strings <=32 characters,
+18 significant digits, exponent -8..8. Tick times multiplier must be exact
+kopecks. Oversized computed quantities are refused, not clipped. Input/result
+canonical JSON is capped at 8 MiB with scalar/collection preflight and streamed
+encoding; the example/canary use 1 MiB. Decisions cannot exceed released targets;
+financial/restriction records are capped at 100,000, other rows at provider caps.
+
+## Clocks, eligibility and finance
+
+Times are UTC milliseconds; the account is `[start, end)`, initially flat.
+Preparation retains consumed rows, including quarantined observations, within
+the held provider read guard. It reuses calendar snapshots/classification and
+historical target releases. Its economic hash binds scoped causal frames,
+schedule attribution, coverage assurance, observations, rules, decisions and
+source bytes. Full generation and the inclusive-cutoff reader identity remain
+provenance. Cutoff notices and later prices cannot affect the account; a known
+post-end closure can affect a preceding required flatten. Unrelated distant
+schedule revisions and relocation do not change its economic identity.
+
+One pending order gets one attempt at the first observed whole-bucket opening
+in its first eligible block. Covered-empty slots may pass; a fully empty block
+expires it. Bad price/affordability consumes the attempt. A later flat decision
+replaces pending; a held account ignores entries. A decision after a bucket's
+opening cannot fill that opening, even if its first print has offset two.
+
+The open is the first positive-volume print under the disclosed bucket-time
+idealization. Source offsets are retained; opening mark age is floored at zero
+when this modeled opening precedes that source minute. Close mark age uses the
+last observed minute, with availability at bucket end. Unknown/mixed/partial
+time, a present zero-volume row or an explicit unsupported restriction stops
+authoritative continuation even while flat. A later quote cannot restore an
+unknown exposure path. In-period contradictory notices preserve earlier-as-of
+actions but stop at discovery; mid-bucket halts cannot certify later OHLC touches.
+
+Continuously explicit closures >=24 hours trigger flatten at the last scheduled
+whole eligible opening. No weekday shortcut or inference from absent trades.
+Embargo runs from flatten through reopening; later delivery of pre-break signals
+is stale. Flat covered-empty flatten buckets need no sale. A held missing flatten
+retains a mandatory diagnostic exit and withholds completion. Late announcements
+act prospectively and distinguish no remaining opportunity from a missed known
+obligation. Reconstructed calendars disclose their retrospective assumption.
+
+At a boundary: finish the outgoing candle under its old rule; stop at exclusive
+end; otherwise install incoming calendar/rules, mark an existing position at the
+supported new opening (or supported carry), release decisions, then execute
+opening actions. Decisions see the pre-fill state. Opening exit reasons are
+snapshotted in order: stop gap, liquidation, long break, holding limit, target gap.
+One fill/fee preserves all applicable reasons. A favorable opening target beats
+later opposite extrema; unordered intrabar double touch uses the stop. Intrabar
+effects become available only at bucket end; protection applies in the entry bar.
+
+Frozen quantity is the minimum of exact risk and funding floors. Worst-band loss
+includes two current fees; funding divides equity minus reserve by initial margin
+plus fee. Entry checks the frozen band and quantity against then-current funds,
+reserve and maintenance without resizing. Collateral is reserved, not spent.
+PnL is signed quantity times price difference times multiplier, with each fill
+fee deducted once. No variation-margin second credit or daily entry-basis reset.
+
+Maintenance is sampled at eligible opens/closes and supported effective rule
+changes, not an invented path through unordered intrabar extrema. Equity equal
+to maintenance is sufficient; equity <=0 independently fails. Failure prohibits
+future entries and liquidates at the next supported opening. Negative debt and
+earlier breach survive later unavailable coverage. Closing fees are checked even
+when now flat. At exclusive end a still-supported position closes synthetically
+at the last in-period close/carry using the outgoing fee. No price/fee is needed
+for a fully supported flat account. No expiry substitute is implemented.
+
+## Results and independent validation
+
+`moex.account-result.v1` contains dispositions/cancellations, timed fills, trades,
+sampled states, all failure categories, diagnostic facts and result/input/source
+identities. Authoritative money is **kopecks**, prices are **ticks**, quantities
+are signed whole contracts; return and drawdown use numerator/denominator pairs.
+Completed performance is `None` after failure, unavailable support or missed
+required execution. Diagnostic drawdown may exceed 100% after negative equity.
+
+`validate(prepared, result)` checks exact schemas/identity and independently folds
+the saved ledger, samples, first entry opportunities and first required exits.
+It never calls the executor. Resealing a whole omitted trade or fake completion
+does not bypass validation. It is not proof of broker fillability, external signal
+causality or market profitability. `AccountError` exposes malformed/unsupported
+account requests; provider domain errors remain visible, and unexpected errors
+are not converted to successful empty accounts.

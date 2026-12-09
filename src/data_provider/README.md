@@ -1,5 +1,18 @@
 # Shared data provider
 
+The held MOEX read session also exposes `execution_context(...)` with the same
+instrument/period/timeframe arguments as `load_slice`. It returns owned consumed
+observations (including quarantined rows), validated calendar/coverage/card,
+historical releases strictly before the exclusive end, and reader provenance.
+It rechecks members and the guard before returning; callers must not reopen
+private members after releasing that guard. This additive accessor currently
+performs the ordinary slice read plus a second guarded context/raw-row read and
+causal target evaluation. It does not claim single-pass I/O or change the old
+inclusive-cutoff `load_slice` contract. Its final reader mask is never an opening
+execution permit. [MOEX accounts](../../tools/pattern_lab/moex_accounts/README.md)
+project opening-time eligibility and supply explicit financial scenarios; the
+provider does not certify reference-only financial cards as execution policy.
+
 Merlin's [Parquet integration](../../docs/PARQUET_INPUTS.md) consumes this API with
 strict target continuity in `core.data_input`, explicit prepared-frame transport
 and application replay pins. That integration does not change shared reader bytes,

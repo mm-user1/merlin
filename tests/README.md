@@ -1,5 +1,24 @@
 # Tests
 
+## Single-series MXI account execution
+
+`test_moex_accounts_execution.py`, `test_moex_accounts_calendar.py`,
+`test_moex_accounts_validation.py` and `test_moex_accounts_workers.py` cover exact
+tick/kopeck hand ledgers, ordering, causal calendar/long-break behavior, unsupported
+prefixes, independently checked resealed forgeries and the published-fixture to
+direct/two-worker to generic-codec path. The maintained raw MXI reference fixture
+is a hypothetical held-contract arithmetic check, not an executed week or broker
+cash-history claim. Tests never import ignored work evidence or download data.
+
+Run with `tools/run_tests.py --` and external `MERLIN_TEST_ROOT`, one test process,
+at most two spawn workers and one native thread per child. Keep process-tree RAM
+under 4 GiB, scratch under 1 GiB and at least 10 GiB free; fixture timeout 120s,
+focused group timeout 15m. Relevant preservation includes worker, account
+preparation/execution/verification, MOEX reader/calendar/followup/consumer
+admission, execution-source attribution and generic codec framing tests. Report
+actual host permission failures separately; do not silently waive or elevate
+Windows symlink tests. No browser gate is needed for this executor-only surface.
+
 ## MOEX data foundation and crypto admission
 
 The v2 follow-up adds revision-local scope/partition admission, incomplete fragments,

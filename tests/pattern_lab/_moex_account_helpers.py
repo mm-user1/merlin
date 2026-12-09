@@ -1,0 +1,41 @@
+"""Tiny explicit account scenarios, all built through real publication/preparation."""
+from copy import deepcopy
+from ._moex_helpers import T,H,STEP,source,phase,published,revisions
+from tools.pattern_lab.moex_accounts import prepare
+
+
+def market(prices=None, **kwargs):
+    values=prices or [(101,102,100,101)]*5
+    item=source(family='MXI',secId='MMH0',count=len(values),**kwargs)
+    for index,price in enumerate(values):item['rows'].loc[index,['open','high','low','close']]=price
+    return item
+
+
+def policy(**changes):
+    result=dict(capital='100000',reserve='10000',risk=dict(numerator=2,denominator=100),tick='.05',multiplier='10',
+        supportedUntil=T+60*24*H,attribution='explicit synthetic pre-expiry scenario',unsupportedExecutionIntervals=[],
+        rules=[dict(effectiveAt=T,knownAt=T,longInitial='12000',shortInitial='12000',longMaintenance='9000',shortMaintenance='9000',fee='2',attribution='synthetic hand ledger',kind='scenario')])
+    result.update(deepcopy(changes));return result
+
+
+def decision(direction=1, **changes):
+    value=dict(id='signal',targetId=f'{T}:{T+STEP}',originalRelease=T+STEP,emittedAt=T+STEP,direction=direction,
+        bandLow='100',bandHigh='102',stop='95' if direction==1 else '107',target='120' if direction==1 else '82',maxHoldingMs=H,formula='explicit synthetic decision')
+    value.update(changes);return value
+
+
+def prepared(tmp_path, *, item=None, decisions=None, scenario=None,start=T+STEP,end=T+5*STEP):
+    root,key=published(tmp_path/'pack',item or market())
+    return prepare(root,key,start=start,end=end,warmupStart=T,policy=scenario or policy(),decisions=[decision()] if decisions is None else decisions)
+
+
+def canary_jobs(tmp_path):
+    from tools.pattern_lab.moex_accounts import AccountJob
+    long=market([(101,102,100,101),(101,121,100,120),(120,121,119,120),(120,121,119,120),(120,121,119,120)])
+    short=market([(101,102,100,101),(101,102,81,82),(82,83,81,82),(82,83,81,82),(82,83,81,82)])
+    failure=market([(1000,1001,999,1000),(1000,1001,789,790),(1,2,1,1),(1,2,1,1),(1,2,1,1)])
+    p=policy(risk=dict(numerator=40,denominator=100));p['rules'][0].update(longInitial='8000',shortInitial='8000',longMaintenance='7000',shortMaintenance='7000')
+    unavailable=market();unavailable['context']['coverage']=[dict(start=T,end=T+2*STEP,state='covered',reason='declared'),dict(start=T+2*STEP,end=T+4*H,state='unknown',reason='synthetic gap')]
+    return [AccountJob(prepared(tmp_path/'long',item=long)),AccountJob(prepared(tmp_path/'short',item=short,decisions=[decision(-1)])),
+        AccountJob(prepared(tmp_path/'failed',item=failure,scenario=p,decisions=[decision(bandLow='999',bandHigh='1000',stop='700',target='1200')])),
+        AccountJob(prepared(tmp_path/'unavailable',item=unavailable))]
