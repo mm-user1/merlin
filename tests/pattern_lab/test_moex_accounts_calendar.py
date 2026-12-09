@@ -41,7 +41,7 @@ def test_late_long_break_notice_only_prospective_flatten(tmp_path,opportunity):
     r=checked(prepared(tmp_path,item=item,end=end))
     assert not r['unavailable'],r['unavailable']
     assert r['fills'][-1]['time']==(T+3*STEP if opportunity else reopen)
-    assert r['policyFailures']==([] if opportunity else ['lateKnownBreakNoOpportunity'])
+    assert r['policyFailures']==([] if opportunity else [dict(reason='lateKnownBreakNoOpportunity',time=clock,phase='incoming',flatten=close-STEP,start=close,reopen=reopen)])
 
 
 def test_unknown_between_closed_fragments_is_not_long_break(tmp_path):

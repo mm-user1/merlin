@@ -13,6 +13,15 @@ execution permit. [MOEX accounts](../../tools/pattern_lab/moex_accounts/README.m
 project opening-time eligibility and supply explicit financial scenarios; the
 provider does not certify reference-only financial cards as execution policy.
 
+The accessor optionally accepts bounded `targetIds` and returns `targetEvidence`
+for just those released origins. `moex_calendar.evaluate(..., releaseEvidence=)`
+can fill caller-owned empty ID slots from its existing release/conflict loop:
+first availability, timeframe/date, ordered constituent spans and original block
+references, then first material contradiction before the exclusive cutoff.
+The collector is bounded before copying spans and does not change ordinary
+outputs, strictness, release decisions or reader identities. It is not a second
+aggregation engine or an execution decision. Ordinary calls need no collector.
+
 Merlin's [Parquet integration](../../docs/PARQUET_INPUTS.md) consumes this API with
 strict target continuity in `core.data_input`, explicit prepared-frame transport
 and application replay pins. That integration does not change shared reader bytes,

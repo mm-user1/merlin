@@ -6,6 +6,10 @@ tick/kopeck scenarios, independent ledger validation and the existing direct/spa
 worker path. This does not add MOEX Configuration Study/Strategy Screen reports
 or change the crypto account policy. The API guide includes a bounded synthetic
 offline example, supported-prefix stopping and financial/calendar conventions.
+The account v2 contract adds declared released-origin dependencies, causal
+disposition history, exact financial sample phases and separate coverage facts;
+unaccepted v1 account documents require re-preparation. Market-pack and crypto
+account schemas remain unchanged.
 
 For sparse two-period native execution and exact monthly numerical evidence, see
 the [Strategy Screen backend](strategy_screen/README.md). Its `strategy-screen`,

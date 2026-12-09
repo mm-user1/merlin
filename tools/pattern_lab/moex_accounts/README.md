@@ -29,6 +29,10 @@ Put spawned calls under `if __name__ == '__main__':` on Windows. The direct pure
 call is `execute(account)`; the typed job calls both execution and validation.
 `run_jobs` accepts one or two workers, lazily admits inputs before submitting,
 keeps at most two submitted/running/undrained jobs, and sorts results by input ID.
+Repeated valid jobs are legal and stable in input order within equal IDs. Every
+item, including `None`, is admitted as an exact `AccountJob`/`PreparedAccount`
+before calling supplied methods or serializing; exhaustion is `StopIteration`.
+Direct, batch and worker entry points re-admit canonical owned bytes.
 The existing pool owns native-thread limits and teardown. No custom extensions
 are needed. Generic codec integrity is separate from independent financial
 validation and does not create an existing configuration-chunk document.
@@ -77,7 +81,7 @@ may originate later than its target release, but delivery must never relabel an
 old originating signal as newly released. External formula causality remains the
 caller's responsibility. All bands/brackets must be exactly tick-aligned.
 
-Prepared `moex.account-input.v1` is an immutable canonical bytes value, not a
+Prepared `moex.account-input.v2` is an immutable canonical bytes value, not a
 frozen wrapper around mutable arrays. Documents returned by `.document()` are
 fresh copies. Construction, restore and validation check the nonempty fixed
 implementation inventory. Tick/kopeck arithmetic uses Python integers; decimal
@@ -89,6 +93,33 @@ kopecks. Oversized computed quantities are refused, not clipped. Input/result
 canonical JSON is capped at 8 MiB with scalar/collection preflight and streamed
 encoding; the example/canary use 1 MiB. Decisions cannot exceed released targets;
 financial/restriction records are capped at 100,000, other rows at provider caps.
+`prepare_document` accepts a decoded dictionary; `PreparedAccount` accepts only
+canonical JSON bytes. Both dispatch the version before checking v2 fields.
+Unaccepted v1 development artifacts must be re-prepared from their original
+inputs; automatic resealing or compatibility execution is not provided. Nested
+field families are closed and exact: bool cannot substitute for a monetary,
+timestamp, quantity or ratio integer. Negative output debt remains valid.
+
+Only decision-referenced released origins are retained as targets: timeframe,
+trading date, first availability, ordered constituent spans/block references,
+and the first material post-release contradiction before cutoff. These facts
+come from the provider's existing candidate/release checks. Completeness-only
+daily withdrawal and a covered-empty final constituent are included. Before
+sizing an otherwise eligible flat decision, its origin becomes a dependency,
+even if sizing or the later price/funds check rejects it. A known contradiction
+stops at first use; a later contradiction stops at discovery. Restoration cannot
+revive a released origin. Held, failed, embargoed, stale and pre-start decisions
+do not activate origins. Input identity binds declared dependencies before any
+execution, independently of whether that execution eventually consumes them.
+
+Provenance retains SHA-256 reader/generation IDs, validated card financial
+references, timeframe, 1–128 coverage source references and excluded restrictions.
+Restrictions are validated with 1–64 source references before partitioning:
+only period-overlapping intervals published before end enter economics. Others
+remain provenance and add no event or sample. Equivalent coverage reference
+labels change full input bytes but preserve input identity and financial output.
+The fixed source closure includes initialized `study/context.py` as well as the
+execution, preparation, worker-dispatch and provider helpers.
 
 ## Clocks, eligibility and finance
 
@@ -119,6 +150,13 @@ actions but stop at discovery; mid-bucket halts cannot certify later OHLC touche
 
 Continuously explicit closures >=24 hours trigger flatten at the last scheduled
 whole eligible opening. No weekday shortcut or inference from absent trades.
+Search neighboring known spans backwards, including short pauses/fragments;
+do not replace a missing scheduled bucket with the closure start or an earlier
+observed trade. Retain the minimal adjacent post-end schedule witness. Calendar
+frames apply until the next relevant notice: rescission before or exactly at
+flatten removes prospective obligations. A failure already incurred stays latched
+with its occurrence time/phase and affected break, including a mandatory
+diagnostic exit. Late notice with no remaining whole opening fails at discovery.
 Embargo runs from flatten through reopening; later delivery of pre-break signals
 is stale. Flat covered-empty flatten buckets need no sale. A held missing flatten
 retains a mandatory diagnostic exit and withholds completion. Late announcements
@@ -150,14 +188,29 @@ when now flat. At exclusive end a still-supported position closes synthetically
 at the last in-period close/carry using the outgoing fee. No price/fee is needed
 for a fully supported flat account. No expiry substitute is implemented.
 
+Financial samples are exhaustive: `initial`; held outgoing `close` or
+`bucketEndAfterFee`; supported `terminalAfterFee`; held `incoming` at an observed
+opening or a change to fee/margin values; `openAfterFee`; `entryAfterFee`.
+Attribution-only changes, held decisions and unchanged carry create no samples.
+Distinct boundary phases remain ordered; an exit-fee breach cannot retroactively
+add liquidation to that exit. Fills retain the `open` convention for entries;
+the common phase table orders entry effects after opening exit effects.
+Coverage intervals progress separately, including flat and covered-empty time.
+Unavailable findings retain detection/publication clocks, detection phase,
+affected interval/origin and the exact latest supported state or coverage-end
+phase. Contradictions intersect retained intervals, even without price samples.
+
 ## Results and independent validation
 
-`moex.account-result.v1` contains dispositions/cancellations, timed fills, trades,
+`moex.account-result.v2` contains dispositions/cancellations, timed fills, trades,
 sampled states, all failure categories, diagnostic facts and result/input/source
 identities. Authoritative money is **kopecks**, prices are **ticks**, quantities
 are signed whole contracts; return and drawdown use numerator/denominator pairs.
 Completed performance is `None` after failure, unavailable support or missed
 required execution. Diagnostic drawdown may exceed 100% after negative equity.
+Ordered `decisionHistory` snapshots expose each disposition as of its phase,
+rather than leaking a later cancellation into an earlier prefix. `coverage`
+records supported elapsed intervals independently of financial samples.
 
 `validate(prepared, result)` checks exact schemas/identity and independently folds
 the saved ledger, samples, first entry opportunities and first required exits.
@@ -166,3 +219,7 @@ does not bypass validation. It is not proof of broker fillability, external sign
 causality or market profitability. `AccountError` exposes malformed/unsupported
 account requests; provider domain errors remain visible, and unexpected errors
 are not converted to successful empty accounts.
+Validation binds every entered disposition to its exact first lawful entry and
+forbids entries/trades for every other disposition. It independently derives the
+complete ordered sample keys, supported-prefix facts, origin activation and
+latched failures; balanced money alone is insufficient.

@@ -2,6 +2,22 @@
 
 ## Single-series MXI account execution
 
+The v2 `test_moex_accounts_boundaries.py` matrix adds effective-frame rescission,
+latched failure clocks, span-based last openings, first released-origin use and
+daily completeness withdrawal/restoration, balanced entry/omission refusals,
+phase-correct post-exit-fee debt, exact samples/coverage, scoped provenance and
+closed integer field families. The initializer trace and helper mutation bind
+the fixed source closure. Five canaries include the −8 RUB post-fee failure.
+
+Windows real worker tests use `_owned_process.py` only in test/support code:
+retained creation handles and verified live descendant generations, native wait,
+finite owned termination, all-survivor cleanup and explicit query/denial errors.
+Run `test_owned_process.py` first to prove actual observation and termination
+before worker crash cases. Coordinator-death tests kill the marker-identified
+lock owner, reacquire the guard while its identified orphan remains alive, then
+clean all owned generations. Production pool teardown and POSIX behavior remain
+unchanged. Command-backend denial/race controls remain alongside native tests.
+
 `test_moex_accounts_execution.py`, `test_moex_accounts_calendar.py`,
 `test_moex_accounts_validation.py` and `test_moex_accounts_workers.py` cover exact
 tick/kopeck hand ledgers, ordering, causal calendar/long-break behavior, unsupported

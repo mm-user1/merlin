@@ -38,4 +38,12 @@ def canary_jobs(tmp_path):
     unavailable=market();unavailable['context']['coverage']=[dict(start=T,end=T+2*STEP,state='covered',reason='declared'),dict(start=T+2*STEP,end=T+4*H,state='unknown',reason='synthetic gap')]
     return [AccountJob(prepared(tmp_path/'long',item=long)),AccountJob(prepared(tmp_path/'short',item=short,decisions=[decision(-1)])),
         AccountJob(prepared(tmp_path/'failed',item=failure,scenario=p,decisions=[decision(bandLow='999',bandHigh='1000',stop='700',target='1200')])),
-        AccountJob(prepared(tmp_path/'unavailable',item=unavailable))]
+        AccountJob(prepared(tmp_path/'unavailable',item=unavailable)),AccountJob(post_fee_account(tmp_path/'postfee'))]
+
+
+def post_fee_account(tmp_path):
+    p=policy(capital='1014',reserve='0',risk=dict(numerator=1,denominator=1))
+    p['rules'][0].update(longInitial='1000',longMaintenance='0')
+    p['rules'].append({**p['rules'][0],'effectiveAt':T+2*STEP,'fee':'30'})
+    return prepared(tmp_path,item=market([(100,101,99,100)]*2+[(1,2,1,1)]*3),scenario=p,
+        decisions=[decision(bandLow='100',bandHigh='100',stop='50',target='200')])

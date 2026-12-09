@@ -13,8 +13,10 @@ DAY=86_400_000
 MAX_STAMP=4_102_444_800_000
 MAX_ROWS=2_000_000
 MAX_BYTES=8*1024*1024
-SCHEMA='moex.account-input.v1'
-RESULT='moex.account-result.v1'
+SCHEMA='moex.account-input.v2'
+RESULT='moex.account-result.v2'
+PHASES={name:i for i,name in enumerate(('initial','coverageEnd','bucketEnd','bucketEndAfterFee','close','terminal','terminalAfterFee','incoming','decision','open','openAfterFee','entry','entryAfterFee'))}
+FINANCIAL=('longInitial','shortInitial','longMaintenance','shortMaintenance','fee')
 # Fixed closure: file content is read, never imported from the research application.
 SOURCES=tuple('src/moex_execution/'+n+'.py' for n in ('__init__','contracts','execution','validation'))+(
     'tools/pattern_lab/moex_accounts/__init__.py','tools/pattern_lab/moex_accounts/preparation.py',
@@ -22,6 +24,7 @@ SOURCES=tuple('src/moex_execution/'+n+'.py' for n in ('__init__','contracts','ex
     'tools/pattern_lab/__init__.py','tools/pattern_lab/study/__init__.py',
     'tools/pattern_lab/study/builtins.py','tools/pattern_lab/study/contracts.py',
     'tools/pattern_lab/study/extensions.py','tools/pattern_lab/study/validation.py',
+    'tools/pattern_lab/study/context.py',
     'src/data_provider/__init__.py','src/data_provider/moex_data.py','src/data_provider/moex_calendar.py',
     'src/data_provider/moex_manifest.py','src/data_provider/data.py','src/data_provider/manifest.py',
     'src/data_provider/errors.py','src/data_provider/pack_lock.py','src/data_provider/update_transaction.py',
@@ -48,6 +51,31 @@ def integer(value,where,low=0,high=MAX_STAMP):
 def text(value,where):
     require(type(value) is str and 0<len(value)<=4096,where+': bounded text required')
     return value
+
+
+def sha256(value,where):
+    require(type(value) is str and re.fullmatch('[0-9a-f]{64}',value) is not None,where+': SHA-256 required')
+
+
+def sequence(value,where,maximum=MAX_ROWS,minimum=0):
+    require(type(value) is list and minimum<=len(value)<=maximum,where+': bounded list required')
+    return value
+
+
+def references(value,where,maximum,minimum=1):
+    for ref in sequence(value,where,maximum,minimum):text(ref,where)
+
+
+def restriction(value):
+    closed(value,'start end knownAt reason sourceRefs','unsupported interval')
+    for key in ('start','end','knownAt'):integer(value[key],key)
+    require(value['start']<value['end'],'restriction interval');text(value['reason'],'restriction reason')
+    references(value['sourceRefs'],'restriction sources',64)
+
+
+def version(value,expected):
+    require(type(value) is dict,'account document must be a decoded dictionary')
+    require(value.get('schema')==expected,'unsupported account version; re-prepare with '+expected)
 
 
 def decimal(value):
@@ -104,12 +132,15 @@ def economic(value):return {k:v for k,v in value.items() if k not in ('inputId',
 
 
 def admit(value):
+    version(value,SCHEMA)
     closed(value,'schema instrument period capital reserve risk rows frames targets decisions rules restrictions assurance sources provenance inputId','prepared account')
-    require(value['schema']==SCHEMA,'unsupported account input version')
+    sha256(value['inputId'],'input identity')
+    require(type(value['sources']) is dict,'source inventory')
     require(value['sources']==implementation(),'required implementation source inventory mismatch')
     i=value['instrument'];closed(i,'id family currency listing maturity supportedUntil attribution tick multiplier tickValue','instrument')
     require(i['family']=='MXI' and i['currency']=='RUB','only dated MXI RUB supported')
     for k in ('id','listing','maturity','attribution'):text(i[k],k)
+    sha256(i['id'],'dated identity')
     try:
         listing=date.fromisoformat(i['listing']);maturity=date.fromisoformat(i['maturity'])
     except (TypeError,ValueError) as exc:raise AccountError('dated instrument boundaries') from exc
@@ -134,7 +165,7 @@ def admit(value):
     stamps=[]
     for r in value['rows']:
         closed(r,'time end open high low close volume firstOffset lastOffset tradingDate blockStart','observation')
-        integer(r['time'],'observation time');require(p['warmupStart']<=r['time']<p['end'] and r['time']%STEP==0 and r['end']==r['time']+STEP,'observation bounds')
+        integer(r['time'],'observation time');integer(r['end'],'observation end');require(p['warmupStart']<=r['time']<p['end'] and r['time']%STEP==0 and r['end']==r['time']+STEP,'observation bounds')
         for k in ('open','high','low','close'):integer(r[k],k,1,10**12)
         require(r['low']<=min(r['open'],r['close'])<=max(r['open'],r['close'])<=r['high'],'OHLC order')
         integer(r['volume'],'volume',0,2**63-1);integer(r['firstOffset'],'first offset',0,4);integer(r['lastOffset'],'last offset',r['firstOffset'],4)
@@ -142,14 +173,30 @@ def admit(value):
     require(stamps==sorted(set(stamps)),'ordered unique observations')
     targets={}
     for t in value['targets']:
-        closed(t,'id start end availableAt','target release')
+        closed(t,'id start end availableAt timeframeMinutes tradingDate spans contradiction','target release')
         text(t['id'],'target ID')
         for k in ('start','end','availableAt'):integer(t[k],k)
         require(p['warmupStart']<=t['start']<t['end']<=t['availableAt']<p['end'] and t['id'] not in targets,'target release bounds')
+        require(t['id']==str(t['start'])+':'+str(t['end']),'target canonical identity')
+        integer(t['timeframeMinutes'],'target timeframe');require(t['timeframeMinutes'] in (5,60,120,240,1440),'target timeframe')
+        text(t['tradingDate'],'target date')
+        previous=t['start']
+        for span in sequence(t['spans'],'origin spans',MAX_ROWS,1):
+            closed(span,'start end blockStart','origin span')
+            for key in span:integer(span[key],key)
+            require(previous<=span['start']<span['end']<=t['end'] and span['blockStart']<=span['start'],'origin interval');previous=span['end']
+        require(t['spans'][0]['start']==t['start'] and previous==t['end'],'origin envelope')
+        conflict=t['contradiction']
+        if conflict is not None:
+            closed(conflict,'knownAt reason start end','origin contradiction')
+            for key in ('knownAt','start','end'):integer(conflict[key],key)
+            require(t['availableAt']<conflict['knownAt']<p['end'] and conflict['start']==t['start'] and conflict['end']==t['end'],'origin contradiction bounds')
+            require(conflict['reason'] in ('definitionChanged','constituentsUnsupported'),'origin contradiction reason')
         targets[t['id']]=t
     ids=set();emissions=set();releases=set()
     for d in value['decisions']:
         closed(d,'id instrumentId targetId originalRelease emittedAt direction bandLow bandHigh stop target maxHoldingMs formula','decision')
+        for key in ('id','instrumentId','targetId','formula'):text(d[key],key)
         require(d['instrumentId']==i['id'] and d['targetId'] in targets,'decision target/instrument')
         text(d['id'],'decision ID');text(d['formula'],'formula attribution')
         integer(d['originalRelease'],'original release');integer(d['emittedAt'],'emission')
@@ -190,20 +237,26 @@ def admit(value):
             require(type(s['eligible']) is bool,'calendar eligibility');text(s['reason'],'calendar reason')
             if s['tradingDate'] is not None:text(s['tradingDate'],'calendar date')
             if s['blockStart'] is not None:integer(s['blockStart'],'calendar block')
-        require([r.get('time') for r in frame['dispositions']]==stamps,'complete observation dispositions')
         for r in frame['dispositions']:
-            closed(r,'time status','row disposition');text(r['status'],'row disposition status')
+            closed(r,'time status','row disposition');integer(r['time'],'row time')
+            require(r['status'] in ('usable','coverage_unavailable','calendar_reference_unavailable','eligibilityBoundary'),'row disposition status')
+        require([r['time'] for r in frame['dispositions']]==stamps,'complete observation dispositions')
     require(clocks==sorted(set(clocks)),'ordered calendar frames')
     a=value['assurance'];closed(a,'kind provider overlapChecked tailChecked omissionAssumption calendarMode','execution assurance')
     require(a['kind'] in ('syntheticDeclared','providerRelativeReconstructed') and a['calendarMode'] in ('reconstructedZeroLatency','evidencedAnnouncements'),'assurance model')
     require(a['overlapChecked'] is True and a['tailChecked'] is True,'coverage checks')
     text(a['provider'],'provider');text(a['omissionAssumption'],'omission assumption')
     for r in value['restrictions']:
-        closed(r,'start end knownAt reason sourceRefs','unsupported interval')
-        for k in ('start','end','knownAt'):integer(r[k],k)
-        require(r['start']<r['end'],'restriction interval');text(r['reason'],'restriction reason')
-        require(type(r['sourceRefs']) is list and 0<len(r['sourceRefs'])<=64,'restriction attribution')
-        for ref in r['sourceRefs']:text(ref,'restriction source')
+        restriction(r);require(r['start']<p['end'] and r['end']>p['start'] and r['knownAt']<p['end'],'unscoped restriction')
+    provenance=value['provenance'];closed(provenance,'readerIdentity generationId cardFinancial timeframeMinutes coverageSourceRefs excludedRestrictions','provenance')
+    sha256(provenance['readerIdentity'],'reader identity');sha256(provenance['generationId'],'generation identity')
+    integer(provenance['timeframeMinutes'],'provenance timeframe');require(provenance['timeframeMinutes'] in (5,60,120,240,1440),'provenance timeframe')
+    financial=provenance['cardFinancial'];closed(financial,'availability references','card financial')
+    require(financial['availability'] in ('unavailable','referenceOnly'),'card financial availability');references(financial['references'],'financial references',64,0)
+    references(provenance['coverageSourceRefs'],'coverage sources',128)
+    for r in sequence(provenance['excludedRestrictions'],'excluded restrictions',100000):
+        restriction(r);require(not (r['start']<p['end'] and r['end']>p['start'] and r['knownAt']<p['end']),'included restriction in provenance')
+    require(set(targets)=={d['targetId'] for d in value['decisions']},'only declared origin dependencies')
     require(value['inputId']==digest(economic(value)),'account input identity')
     bounded_json(value)
     return value
@@ -214,14 +267,128 @@ class PreparedAccount:
     raw: bytes
 
     def __post_init__(self):
-        require(type(self.raw) is bytes and len(self.raw)<=MAX_BYTES,'owned bounded prepared bytes')
-        value=json.loads(self.raw);require(bounded_json(value)==self.raw,'canonical prepared bytes');admit(value)
+        self.document()
 
-    def document(self):return admit(json.loads(self.raw))
+    def document(self):
+        raw=getattr(self,'raw',None)
+        require(type(raw) is bytes and len(raw)<=MAX_BYTES,'owned bounded prepared bytes required')
+        try:value=json.loads(raw)
+        except (json.JSONDecodeError,UnicodeDecodeError,RecursionError) as exc:raise AccountError('invalid prepared JSON bytes') from exc
+        version(value,SCHEMA)
+        require(bounded_json(value)==raw,'canonical prepared bytes required')
+        return admit(value)
 
     def __reduce__(self):return (PreparedAccount,(self.raw,))
 
 
 def prepare_document(value):
+    version(value,SCHEMA)
     value=dict(value);value['inputId']=digest(economic(value))
     return PreparedAccount(bounded_json(value))
+
+
+STATE_PHASES=('initial','close','bucketEndAfterFee','terminalAfterFee','incoming','openAfterFee','entryAfterFee')
+DISPOSITION_REASONS=('beforeStart','held','economicFailure','longBreakEmbargo','staleBeforeReopen','pending',
+    'zeroQuantity','outsideFrozenBand','currentAffordability','filled','emptyFirstBlock','replaced','periodEnd','unavailablePrefix')
+EXIT_REASONS=('stop','target','stopGap','liquidation','longBreak','holdingLimit','targetGap','syntheticTerminal')
+AMOUNT=10**42
+
+
+def optional_integer(value,where,low=0,high=MAX_STAMP):
+    if value is not None:integer(value,where,low,high)
+
+
+def ratio(value,where):
+    sequence(value,where,2,2);integer(value[0],where,-AMOUNT,AMOUNT);integer(value[1],where,1,AMOUNT)
+
+
+def disposition(value):
+    require(type(value) is dict,'disposition dictionary')
+    keys='id status reason actionAt'
+    if 'quantity' in value:keys+=' qRisk qFunds quantity unitRisk'
+    if value.get('status')=='entered':keys+=' actualStopDistance rewardRisk'
+    closed(value,keys,'disposition');text(value['id'],'decision ID');integer(value['actionAt'],'action time')
+    require(value['status'] in ('ignored','pending','rejected','entered','expired','cancelled','unprocessed'),'disposition status')
+    require(value['reason'] in DISPOSITION_REASONS,'disposition reason')
+    for key in ('qRisk','qFunds','quantity','unitRisk','actualStopDistance'):
+        if key in value:integer(value[key],key,0,AMOUNT)
+    if 'rewardRisk' in value:ratio(value['rewardRisk'],'reward risk')
+
+
+def result_document(value):
+    """Closed field families first; causal and financial relationships follow."""
+    version(value,RESULT)
+    closed(value,'schema inputId sources assurance policy dispositions cancellations fills trades states breaches unavailable policyFailures coverage decisionHistory completed economicFailure unresolvedExposure performance diagnostic resultId','account result')
+    bounded_json(value)
+    for key in ('inputId','resultId'):sha256(value[key],key)
+    require(type(value['sources']) is dict,'result sources')
+    for key,item in value['sources'].items():text(key,'source path');sha256(item,'source hash')
+    for flag in ('completed','economicFailure'):require(type(value[flag]) is bool,'boolean result flag')
+    integer(value['unresolvedExposure'],'unresolved exposure',-10**9,10**9)
+    for name in ('dispositions','cancellations','fills','trades','states','breaches','unavailable','policyFailures','coverage','decisionHistory'):
+        sequence(value[name],name)
+    for item in value['dispositions']:disposition(item)
+    for item in value['decisionHistory']:
+        closed(item,'time phase disposition','decision history');integer(item['time'],'history time')
+        text(item['phase'],'history phase');require(item['phase'] in PHASES,'history phase');disposition(item['disposition'])
+    for item in value['cancellations']:
+        closed(item,'id time reason','cancellation');text(item['id'],'cancel ID');integer(item['time'],'cancel time')
+        require(item['reason'] in ('economicFailure','longBreakEmbargo','replaced','periodEnd','unavailablePrefix'),'cancel reason')
+    for item in value['fills']:
+        closed(item,'decisionId kind time phase price quantity fee reasons synthetic bucket markSource','fill')
+        text(item['decisionId'],'fill decision');integer(item['time'],'fill time');integer(item['price'],'fill price',1,10**12)
+        integer(item['quantity'],'fill quantity',-10**9,10**9);require(item['quantity']!=0,'nonzero fill')
+        integer(item['fee'],'fill fee',0,AMOUNT)
+        require(item['kind'] in ('entry','exit') and item['phase'] in ('open','bucketEnd','terminal'),'fill kind/phase')
+        require(type(item['synthetic']) is bool,'synthetic flag')
+        for key in ('bucket','markSource'):optional_integer(item[key],key)
+        reasons=sequence(item['reasons'],'fill reasons',5,1)
+        require(all(type(r) is str and r in ('entry',*EXIT_REASONS) for r in reasons) and len(set(reasons))==len(reasons),'fill reasons')
+    for item in value['trades']:
+        closed(item,'decisionId direction quantity entryTime exitTime entryPrice exitPrice gross fees net reasons synthetic','trade')
+        text(item['decisionId'],'trade decision');integer(item['direction'],'trade direction',-1,1);require(item['direction']!=0,'trade direction')
+        integer(item['quantity'],'trade quantity',1,10**9)
+        for key in ('entryTime','exitTime'):integer(item[key],key)
+        for key in ('entryPrice','exitPrice'):integer(item[key],key,1,10**12)
+        for key in ('gross','net'):integer(item[key],key,-AMOUNT,AMOUNT)
+        integer(item['fees'],'trade fees',0,AMOUNT);require(type(item['synthetic']) is bool,'trade synthetic')
+        require(all(type(r) is str and r in EXIT_REASONS for r in sequence(item['reasons'],'trade reasons',5,1)),'trade reasons')
+    for name in ('states','breaches'):
+        for item in value[name]:
+            closed(item,'time phase equity maintenance headroom quantity'+(' balance initialReserved mark markSource markAge' if name=='states' else ''),name)
+            integer(item['time'],'state time');require(item['phase'] in STATE_PHASES,'state phase')
+            integer(item['quantity'],'state quantity',-10**9,10**9)
+            for key in ('balance','equity','headroom'):
+                if key in item:integer(item[key],key,-AMOUNT,AMOUNT)
+            for key in ('maintenance','initialReserved'):
+                if key in item:integer(item[key],key,0,AMOUNT)
+            if name=='states':
+                optional_integer(item['mark'],'mark',1,10**12)
+                for key in ('markSource','markAge'):optional_integer(item[key],key)
+    for item in value['unavailable']:
+        closed(item,'detectedAt detectedPhase start end reason knownAt targetId lastSupportedTime lastSupportedPhase','unavailable')
+        require(item['detectedPhase'] in ('incoming','decision','terminal'),'discovery phase')
+        for key in ('detectedAt','start','end','knownAt','lastSupportedTime'):integer(item[key],key)
+        if item['targetId'] is not None:text(item['targetId'],'unavailable target')
+        text(item['lastSupportedPhase'],'supported phase');require(item['lastSupportedPhase'] in PHASES,'supported phase')
+        text(item['reason'],'unavailable reason')
+        require(item['reason'] in ('laterCalendarContradiction','releasedTargetContradiction','financialRuleUnavailable','terminalMarkUnavailable','markUnavailable','unknown','unsupported','mixed','zeroVolume','coverage_unavailable','calendar_reference_unavailable','eligibilityBoundary','unclassified') or item['reason'].startswith('unsupportedExecution:'),'unavailable reason')
+    for item in value['policyFailures']:
+        closed(item,'reason time phase flatten start reopen','policy failure')
+        require(item['reason'] in ('lateKnownBreakNoOpportunity','missedLongBreakFlatten') and item['phase']=='incoming','policy failure kind')
+        for key in ('time','start','reopen'):integer(item[key],key)
+        optional_integer(item['flatten'],'flatten')
+    for item in value['coverage']:
+        closed(item,'start end knownAt state eligible tradingDate blockStart','coverage fact')
+        for key in ('start','end','knownAt'):integer(item[key],key)
+        require(item['start']<item['end'] and item['state'] in ('covered','closed') and type(item['eligible']) is bool,'coverage interval')
+        if item['tradingDate'] is not None:text(item['tradingDate'],'coverage date')
+        optional_integer(item['blockStart'],'coverage block')
+    for name in ('diagnostic','performance'):
+        item=value[name]
+        if name=='performance' and item is None:continue
+        closed(item,'balance equity fees trades maxExposure minimumHeadroom drawdown returnFraction',name)
+        for key in ('balance','equity','minimumHeadroom'):integer(item[key],key,-AMOUNT,AMOUNT)
+        for key in ('fees','trades','maxExposure'):integer(item[key],key,0,AMOUNT)
+        for key in ('drawdown','returnFraction'):ratio(item[key],key)
+    return value

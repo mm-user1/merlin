@@ -161,7 +161,7 @@ def test_empty_flatten_obligation_depends_on_exposure(tmp_path,held):
     close=T+4*STEP;reopen=close+24*H;end=reopen+2*STEP
     item=market([(101,102,100,101)]*4,stamp=[T,T+STEP,reopen,reopen+STEP],spans=[phase(T,close),phase(close,reopen,False,'long break'),phase(reopen,end)],scope=(T,end))
     r=checked(prepared(tmp_path,item=item,end=end,decisions=[decision()] if held else []))
-    assert r['policyFailures']==(['missedLongBreakFlatten'] if held else [])
+    assert r['policyFailures']==([dict(reason='missedLongBreakFlatten',time=close-STEP,phase='incoming',flatten=close-STEP,start=close,reopen=reopen)] if held else [])
     assert r['completed']==(not held)
     if held:assert r['fills'][-1]['time']==reopen and 'longBreak' in r['fills'][-1]['reasons']
 

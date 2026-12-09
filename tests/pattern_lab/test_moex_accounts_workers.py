@@ -44,6 +44,8 @@ def test_shared_path_canary(tmp_path,monkeypatch):
     assert r['fills'][-1]['reasons']==['stopGap','liquidation'] and r['diagnostic']['fees']==4400
     r=results[jobs[3].admit()]
     assert r['unavailable'] and not r['completed'] and r['unresolvedExposure']==7
+    r=results[jobs[4].admit()]
+    assert r['economicFailure'] and r['diagnostic']['equity']==-800 and r['fills'][-1]['reasons']==['stopGap']
 
 
 def test_documented_offline_example(tmp_path):

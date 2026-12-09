@@ -169,12 +169,15 @@ class _Session:
                          ((bars["availableAt"] >= start) & (bars["availableAt"] < end)).to_numpy(),
                          diagnostics, digest.hexdigest(), self.manifest["generationId"], implementation())
 
-    def execution_context(self, instrumentId, *, start, end, warmupStart=None, timeframeMinutes=5):
+    def execution_context(self, instrumentId, *, start, end, warmupStart=None, timeframeMinutes=5, targetIds=()):
         """Owned raw observations/context under the guard, never a final-mask order permit.
 
         Historical target releases use only announcements strictly before end.
         The ordinary inclusive-cutoff reader identity remains provenance.
         """
+        meta.require(type(targetIds) in (tuple,list) and len(targetIds)<=calendar.MAX_ROWS and
+                all(type(k) is str and len(k)<=64 for k in targetIds),'bounded target identities')
+        origins=dict.fromkeys(targetIds)
         sliced = self.load_slice(instrumentId, start=start, end=end, warmupStart=warmupStart,
                                  timeframeMinutes=timeframeMinutes, strict=False)
         entry = next(e for e in self.manifest['instruments'] if e['instrumentId'] == instrumentId)
@@ -187,12 +190,13 @@ class _Session:
             day['revisions'] = [r for r in day['revisions'] if r['knownAt'] is None or r['knownAt'] < end]
         causal['calendar']['dates'] = [d for d in causal['calendar']['dates'] if d['revisions']]
         targets, diagnostics, _, _ = calendar.evaluate(rows, causal, start=start, end=end,
-            warmupStart=warmup, timeframeMinutes=timeframeMinutes, strict=False)
+            warmupStart=warmup, timeframeMinutes=timeframeMinutes, strict=False,releaseEvidence=origins)
         for key in ('context','prices'):
             meta.verify_member(self.root, self.manifest, entry[key])
         self.check()
         return dict(instrumentId=instrumentId, card=deepcopy(entry['card']), rows=rows.to_dict('records'),
                     context=causal, targets=[t for t in targets if t['availableAt'] < end],
+                    targetEvidence=[v for v in origins.values() if v is not None],
                     diagnostics=diagnostics, readerIdentity=sliced.inputIdentity,
                     generationId=sliced.generationId, implementation=sliced.implementation)
 

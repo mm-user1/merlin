@@ -53,6 +53,37 @@ from ._helpers import (
 pytestmark = pytest.mark.slow
 
 TIMEFRAME = 30
+
+_owned_native=None
+
+
+@pytest.fixture(autouse=True)
+def retained_owned_generations(monkeypatch,request):
+    """Capture real generations before teardown; never reconstruct from dead PIDs."""
+    global _owned_native
+    if os.name!='nt':
+        yield
+        return
+    from multiprocessing.process import BaseProcess
+    from ._owned_process import OwnedProcesses
+    registry=OwnedProcesses();_owned_native=registry
+    original_start=BaseProcess.start
+    original_receive=study_workers.SpawnJobPool._receive
+    def started(process,*args,**kwargs):
+        result=original_start(process,*args,**kwargs)
+        registry.capture(process.pid,handle=process.sentinel)
+        return result
+    def received(pool,*args,**kwargs):
+        message=original_receive(pool,*args,**kwargs)
+        registry.refresh()
+        return message
+    monkeypatch.setattr(BaseProcess,'start',started)
+    monkeypatch.setattr(study_workers.SpawnJobPool,'_receive',received)
+    try:yield
+    finally:
+        request.node.user_properties.append(('owned_generations',json.dumps(registry.records,sort_keys=True)))
+        try:registry.cleanup()
+        finally:registry.close();_owned_native=None
 GROUPS = 16
 # A generous hard outer bound for a whole process scenario on a small host.
 SCENARIO_TIMEOUT = 300.0
@@ -418,6 +449,7 @@ def live(pid: int, *, windows: bool | None = None, run=None) -> bool:
     no localized "no tasks" message has to be recognized.
     """
     pid = int(pid)
+    if windows is None and run is None and os.name=='nt':return _owned_native.alive(pid)
     if _windows() if windows is None else windows:
         command = ["tasklist", "/FI", f"PID eq {pid}", "/NH"]
         completed = _process_command(command, run or subprocess.run)
@@ -440,6 +472,8 @@ def live(pid: int, *, windows: bool | None = None, run=None) -> bool:
 def force_kill(pid: int, *, windows: bool | None = None, run=None) -> None:
     """Terminate one owned process, or establish that it had already exited."""
     pid = int(pid)
+    if windows is None and run is None and os.name=='nt':
+        _owned_native.terminate(pid);return
     if _windows() if windows is None else windows:
         runner = run or subprocess.run
         command = ["taskkill", "/PID", str(pid), "/F", "/T"]
@@ -1360,7 +1394,8 @@ from tools.pattern_lab import data as pack_data
 
 def idle(ready_path):
     Path(ready_path).write_text(str(os.getpid()), encoding="utf-8")
-    while True:
+    deadline=time.monotonic()+90
+    while time.monotonic()<deadline:
         time.sleep(0.2)
 
 
@@ -1374,7 +1409,8 @@ def main():
         Path(marker).write_text(
             json.dumps({{"coordinator": os.getpid(), "child": child.pid}}), encoding="utf-8"
         )
-        while True:
+        deadline=time.monotonic()+90
+        while time.monotonic()<deadline:
             time.sleep(0.2)
 
 
@@ -1400,13 +1436,19 @@ def test_killing_the_coordinator_releases_the_pack_and_publishes_nothing(tmp_pat
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     owned: list[int] = [process.pid]
+    if os.name=='nt':_owned_native.capture(process.pid,handle=process._handle)
     try:
         assert wait_until(lambda: marker.is_file() and child_ready.is_file(), timeout=120.0), (
             "the fixture coordinator never reported its child"
         )
         record = json.loads(marker.read_text(encoding="utf-8"))
+        if os.name=='nt':_owned_native.refresh()
+        owned.append(int(record['coordinator']))
         owned.append(int(record["child"]))
+        actual_child=int(child_ready.read_text(encoding='utf-8'))
+        owned.append(actual_child)
         assert live(record["child"])
+        assert live(record['coordinator']) and live(actual_child)
 
         # While it lives, the pack guard is genuinely held.
         from tools.pattern_lab import PatternLabBusyError
@@ -1415,16 +1457,18 @@ def test_killing_the_coordinator_releases_the_pack_and_publishes_nothing(tmp_pat
             with pack_data.read_session(pack):
                 pass
 
-        process.kill()
-        process.wait(timeout=60.0)
+        force_kill(record['coordinator'])
+        assert wait_until(lambda:not live(record['coordinator']),timeout=10)
         # The OS releases the guard on process exit; no lease or watchdog exists.
         assert wait_until(lambda: _can_acquire(pack), timeout=60.0)
+        assert live(actual_child)  # lock released while the identified orphan lives
         # The child performed no pack read, no publication and no completion.
         assert not output.exists()
         assert not any(pack.glob("**/*.tmp*"))
     finally:
         # Every owned PID is cleaned up even if one cleanup operation fails.
-        force_kill_all(owned)
+        if os.name=='nt':_owned_native.cleanup()
+        else:force_kill_all(owned)
         try:
             process.wait(timeout=30.0)
         except subprocess.TimeoutExpired:  # pragma: no cover - already killed

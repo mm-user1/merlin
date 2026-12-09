@@ -32,8 +32,19 @@ def _frames(raw,start,end,warmup):
                 if lo>0 and full[lo]['state']=='closed':lo-=1;lower=min(lower,full[lo]['end']-c.STEP)
                 upper=end
                 if full[hi]['state']=='closed':upper=max(end,full[hi]['end'])
-                while hi+1<len(full) and full[hi]['end']<=upper and full[hi+1]['state']=='closed' and full[hi]['end']==full[hi+1]['start']:
-                    hi+=1;upper=max(upper,full[hi]['end'])
+                if full[hi]['eligible']:upper=min(full[hi]['end'],end+c.STEP)
+                # Retain short adjacent fragments until either a later whole
+                # opening or the next closure is established. Unknown support
+                # is a boundary, never evidence for a continuous long break.
+                while hi+1<len(full) and full[hi]['end']==full[hi+1]['start']:
+                    current=full[hi]
+                    if current['eligible'] and ((max(end,current['start'])+c.STEP-1)//c.STEP)*c.STEP+c.STEP<=current['end']:break
+                    s=full[hi+1]
+                    if s['state'] not in ('covered','closed'):break
+                    opening=((max(end,s['start'])+c.STEP-1)//c.STEP)*c.STEP
+                    if s['eligible'] and opening+c.STEP<=s['end']:break
+                    hi+=1;upper=max(upper,s['end'])
+                    if s['state']=='closed' and s['end']-s['start']>=c.DAY:break
                 segments=[{**{k:v for k,v in s.items() if not k.startswith('_')},'start':max(lower,s['start']),'end':min(upper,s['end'])} for s in full[lo:hi+1] if s['start']<upper and lower<s['end']]
             else:segments=[]
         evidence=calendar.segments(state,context['coverage'],warmup,end)
@@ -68,13 +79,21 @@ def prepare(root,instrumentId,*,start,end,warmupStart=None,timeframeMinutes=5,po
     money=lambda x:c.scaled(x,Decimal('.01'),'money')
     price=lambda x:c.scaled(x,tick,'price ticks',positive=True,maximum=10**12)
     warmup=start if warmupStart is None else warmupStart
+    target_ids=[]
+    for d in decisions:
+        c.closed(d,'id targetId originalRelease emittedAt direction bandLow bandHigh stop target maxHoldingMs formula','decision request')
+        c.text(d['targetId'],'target identity');target_ids.append(d['targetId'])
+    included=[];excluded=[]
+    for r in policy['unsupportedExecutionIntervals']:
+        c.restriction(r)
+        (included if r['start']<end and r['end']>start and r['knownAt']<end else excluded).append(deepcopy(r))
     with data.read_session(root) as session:
-        raw=session.execution_context(instrumentId,start=start,end=end,warmupStart=warmup,timeframeMinutes=timeframeMinutes)
+        raw=session.execution_context(instrumentId,start=start,end=end,warmupStart=warmup,timeframeMinutes=timeframeMinutes,targetIds=target_ids)
         card=raw['card'];c.require(card['family']=='MXI','only dated MXI supported')
         rows=[dict(time=r['timestamp'],end=r['end'],open=price(r['open']),high=price(r['high']),low=price(r['low']),close=price(r['close']),
             volume=r['volumeContracts'],firstOffset=r['firstObservedMinuteOffset'],lastOffset=r['lastObservedMinuteOffset'],
             tradingDate=r['tradingDate'],blockStart=r['blockStart']) for r in raw['rows']]
-        targets=[dict(id=str(r['timestamp'])+':'+str(r['end']),start=r['timestamp'],end=r['end'],availableAt=r['availableAt']) for r in raw['targets']]
+        targets=sorted(raw['targetEvidence'],key=lambda t:(t['availableAt'],t['id']))
         normalized=[]
         for d in decisions:
             c.closed(d,'id targetId originalRelease emittedAt direction bandLow bandHigh stop target maxHoldingMs formula','decision request')
@@ -94,8 +113,9 @@ def prepare(root,instrumentId,*,start,end,warmupStart=None,timeframeMinutes=5,po
         doc=dict(schema=c.SCHEMA,instrument=dict(id=instrumentId,family='MXI',currency='RUB',listing=card['listing'],maturity=card['maturity'],
             supportedUntil=policy['supportedUntil'],attribution=policy['attribution'],tick=str(tick),multiplier=str(multiplier),tickValue=tick_value),
             period=dict(start=start,end=end,warmupStart=warmup),capital=money(policy['capital']),reserve=money(policy['reserve']),risk=deepcopy(policy['risk']),
-            rows=rows,frames=_frames(raw,start,end,warmup),targets=targets,decisions=normalized,rules=rules,restrictions=deepcopy(policy['unsupportedExecutionIntervals']),
+            rows=rows,frames=_frames(raw,start,end,warmup),targets=targets,decisions=normalized,rules=rules,restrictions=included,
             assurance={**{k:raw['context']['assurance'][k] for k in ('kind','provider','overlapChecked','tailChecked','omissionAssumption')},'calendarMode':raw['context']['calendar']['mode']},sources=c.implementation(),
-            provenance=dict(readerIdentity=raw['readerIdentity'],generationId=raw['generationId'],cardFinancial=card['financial'],timeframeMinutes=timeframeMinutes))
+            provenance=dict(readerIdentity=raw['readerIdentity'],generationId=raw['generationId'],cardFinancial=card['financial'],timeframeMinutes=timeframeMinutes,
+                coverageSourceRefs=deepcopy(raw['context']['assurance']['sourceRefs']),excludedRestrictions=excluded))
         session.check()
     return c.prepare_document(doc)

@@ -284,7 +284,7 @@ def overlaps(left, right):
     return any(a < y and x < b for a,b,_ in left for x,y,_ in right)
 
 
-def evaluate(rows, context, *, start, end, warmupStart, timeframeMinutes, strict=True):
+def evaluate(rows, context, *, start, end, warmupStart, timeframeMinutes, strict=True, releaseEvidence=None):
     """Evaluate simultaneous notices, then releases; bind these same scoped facts."""
     import numpy as np
     timeframe = timeframeMinutes
@@ -294,6 +294,14 @@ def evaluate(rows, context, *, start, end, warmupStart, timeframeMinutes, strict
         require(value % STEP == 0,"request must use 5m boundaries")
     require(warmupStart <= start < end and (end-warmupStart)//STEP <= MAX_ROWS,"invalid/unbounded request")
     require(type(strict) is bool, "strict must be boolean")
+    # Optional bounded collector, keyed only by caller-declared origins. It does
+    # not participate in candidate selection, ordinary outputs or identities.
+    if releaseEvidence is not None:
+        require(type(releaseEvidence) is dict and len(releaseEvidence)<=MAX_ROWS,
+                'bounded release evidence requested')
+        require(all(type(k) is str and len(k)<=64 and v is None for k,v in releaseEvidence.items()),
+                'empty canonical origin slots required')
+    evidence_bytes=0
     days = context["calendar"]["dates"]
     relevant = {d["tradingDate"] for d in days if any(
         date_applies(r,warmupStart,end) if timeframe == 1440 else
@@ -347,6 +355,11 @@ def evaluate(rows, context, *, start, end, warmupStart, timeframeMinutes, strict
             reasons,_ = inputs(old)
             if old not in definitions or reasons:
                 errors.add("calendarRevisionConflict")
+                key=str(old[1])+':'+str(old[2])
+                fact=releaseEvidence.get(key) if releaseEvidence is not None else None
+                if fact is not None and fact['contradiction'] is None and clock<end:
+                    fact['contradiction']=dict(knownAt=clock,start=old[1],end=old[2],
+                        reason='definitionChanged' if old not in definitions else 'constituentsUnsupported')
         for candidate in ordered_defs:
             day,a,b,spans = candidate
             release = max(b,clock)
@@ -376,6 +389,19 @@ def evaluate(rows, context, *, start, end, warmupStart, timeframeMinutes, strict
                                 low=float(selected["low"].min()),close=float(selected.iloc[-1]["close"]),volumeContracts=volume))
             released.append(candidate)
             released_set.add(candidate)
+            key=str(a)+':'+str(b)
+            if releaseEvidence is not None and key in releaseEvidence and release<end:
+                # Bound the copied constituent list before allocating it. The
+                # fixed reserve covers scalar fields and a future contradiction.
+                cost=512
+                for x,y,ref in spans:
+                    cost+=len(str(x))+len(str(y))+len(str(ref))+40
+                    require(evidence_bytes+cost<=8*1024*1024,'release evidence byte limit')
+                fact=dict(id=key,start=a,end=b,availableAt=release,timeframeMinutes=timeframe,
+                    tradingDate=day,spans=[dict(start=x,end=y,blockStart=ref) for x,y,ref in spans],contradiction=None)
+                # Reserve room for the first contradiction before accumulation.
+                evidence_bytes+=cost
+                releaseEvidence[key]=fact
         # Only the final applicable state supplies current-base readiness. A
         # temporary pre-release withdrawal alone is not a permanent error.
         final_state,final_evidence,final_status = state,evidence,statuses
