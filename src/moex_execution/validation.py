@@ -97,7 +97,7 @@ def validate(prepared, result):
     # Independently locate the first unsupported transition, including later
     # reclassification of a bucket already consumed under an earlier snapshot.
     boundaries=_boundaries(doc)
-    consumed=[];unsupported=None;last_frame=None;origins={o['id']:o for o in doc['targets']};activated=set()
+    consumed=[];unsupported=None;last_frame=None;origins={o['id']:o for o in doc['targets']};activated=set();replacement_clocks=set()
     for index,time in enumerate(boundaries[:-1]):
         frame=_frame(doc,time);bucket=time//STEP*STEP
         contradiction=None
@@ -137,6 +137,8 @@ def validate(prepared, result):
         bad=next((origins[key] for key in origins if key in activated and origins[key]['contradiction'] and origins[key]['contradiction']['knownAt']<=time),None)
         if bad:
             unsupported=(time,bad['start'],bad['end'],'releasedTargetContradiction',bad['contradiction']['knownAt'],bad['id'],'decision');break
+        if decision and not held and not failure and not _embargo(frame,time) and decision['originalRelease']>=reopened:
+            replacement_clocks.add(time)
         for segment in frame['segments']:
             a,b=max(time,segment['start']),min(boundaries[index+1],segment['end'])
             if a<b:append_coverage(consumed,dict(start=a,end=b,knownAt=frame['knownAt'],**{k:segment[k] for k in ('state','eligible','tradingDate','blockStart')}))
@@ -266,7 +268,7 @@ def validate(prepared, result):
         loss=distance*tick+2*rule['fee'];qr=b*doc['risk']['numerator']//(doc['risk']['denominator']*loss);qf=max(0,(b-doc['reserve'])//(rule[side+'Initial']+rule['fee']));q=min(qr,qf)
         require((o.get('qRisk'),o.get('qFunds'),o.get('quantity'),o.get('unitRisk'))==(qr,qf,q,loss),'frozen sizing facts')
         if not q:require(o['status']=='rejected' and o['reason']=='zeroQuantity' and o['actionAt']==t,'zero sizing');continue
-        next_decision=next((x['emittedAt'] for x in doc['decisions'] if x['emittedAt']>t),end)
+        next_decision=min((clock for clock in replacement_clocks if clock>t),default=end)
         # Reassess the prospective deadline at each effective boundary. A
         # disposition ends this scan permanently; later snapshots cannot revive it.
         stop_key=(limit,PHASES[unsupported[6]]) if unsupported else (end,PHASES['terminal'])
@@ -319,7 +321,7 @@ def validate(prepared, result):
                 require(exit is not None and exit['phase']=='terminal','supported terminal closure required')
                 prior=[s for s in states if s['time']<=t and s['quantity']]
                 require(prior and (exit['price'],exit['markSource'])==(prior[-1]['mark'],prior[-1]['markSource']) and exit['reasons']==['syntheticTerminal'],'terminal mark/source');verified_exit=True;break
-            if t>=limit:break
+            if unsupported and (t,PHASES['incoming'])>=(limit,PHASES[unsupported[6]]):break
             frame=_frame(doc,t);row=rows.get(t);open_ok=row is not None and _support(frame,t,row)=='covered'
             for a,b,c in _closures(frame):
                 if (a if a is not None else b)<=t and (c is None or t<c):

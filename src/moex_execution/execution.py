@@ -178,7 +178,8 @@ def execute(prepared):
             stop(t,bucket,min(end,bucket+STEP),kind,known);break
         if t%STEP==0:used[t]=kind
         known_breaks=breaks(frame)
-        embargo=next((b for b in known_breaks if (b['flatten'] if b['flatten'] is not None else b['start'])<=t and (b['reopen'] is None or t<b['reopen'])),None)
+        embargoes=[b for b in known_breaks if (b['flatten'] if b['flatten'] is not None else b['start'])<=t and (b['reopen'] is None or t<b['reopen'])]
+        embargo=bool(embargoes)
         reopened=max((b['reopen'] for b in known_breaks if b['reopen'] is not None and b['reopen']<=t),default=0)
         eligible_open=row is not None and kind=='covered'
         if position:
@@ -191,10 +192,11 @@ def execute(prepared):
             cancel(t,'longBreakEmbargo')
             if position:
                 mandatory=True
-                a=embargo['flatten']
-                reason='lateKnownBreakNoOpportunity' if a is None or t>a and frame['knownAt']>a else 'missedLongBreakFlatten' if t==a and not eligible_open else None
-                if reason and not any(p['start']==embargo['start'] for p in policy_failures):
-                    policy_failures.append(dict(reason=reason,time=t,phase='incoming',**embargo))
+                for obligation in embargoes:
+                    a=obligation['flatten']
+                    reason='lateKnownBreakNoOpportunity' if a is None or t>a and frame['knownAt']>a else 'missedLongBreakFlatten' if t==a and not eligible_open else None
+                    if reason and not any(p['start']==obligation['start'] for p in policy_failures):
+                        policy_failures.append(dict(reason=reason,time=t,phase='incoming',**obligation))
         if pending:
             eligible=[s for s in normalized(frame['segments']) if s['state']=='covered' and s['eligible']]
             first=next((s for s in eligible if ((max(s['start'],pending['emittedAt'])+STEP-1)//STEP)*STEP+STEP<=s['end']),None)

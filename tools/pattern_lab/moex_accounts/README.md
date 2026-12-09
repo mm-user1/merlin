@@ -120,6 +120,9 @@ Preparation finds the first unconditional calendar support loss from guarded
 snapshots, independently of decisions or money. At encounter it selects the
 earliest sufficient structural cause within the winning category: projected
 hole, unsupported state/eligibility, incompatible owners, then row disposition.
+Within `unsupported`, an independently sufficient unowned, ambiguous or eligible
+coverage interval takes precedence over a closed/eligible relational pair, even
+when the pair is earlier. A uniquely closed interval needs no price coverage.
 It compares that fixed local fact through grouped announcement history. Owner
 sets and both sides of relational causes are transient facts, not serialized
 history. Another defect temporarily outranking this one does not reset its
@@ -133,6 +136,13 @@ raw-history truth is checked at guarded preparation, not independently replayed
 from an already prepared document.
 Reconstructed mode refuses a nonnull publication at admission even when a
 higher-priority stop would leave the witness unused.
+An empty owner set has a publication only when local evidence establishes the
+omission: a covering declared extent and boundary, an actual withdrawal, or an
+exact adjoining edge. A null-scope fragment cannot establish a distant hole.
+Preparation fixes the structural date/side/edge or withdrawal witness before
+dating it through actual grouped notices. Remote notices and relabels do not
+renew it; replacing the establishing boundary does. Before local publication
+the witness is null, including when unrelated notices occur at integer zero.
 
 Provenance retains SHA-256 reader/generation IDs, validated card financial
 references, timeframe, 1–128 coverage source references and excluded restrictions.
@@ -161,7 +171,10 @@ schedule revisions and relocation do not change its economic identity.
 One pending order gets one attempt at the first observed whole-bucket opening
 in its first eligible block. Covered-empty slots may pass; a fully empty block
 expires it. Bad price/affordability consumes the attempt. A later flat decision
-replaces pending; a held account ignores entries. A decision after a bucket's
+replaces pending only if it reaches replacement after suppression and first-use
+origin checks. Pre-start, held, failed, embargoed or stale emissions do not
+replace it. A qualifying decision replaces even when its subsequent size is
+zero; a first-use contradiction stops before replacement. A decision after a bucket's
 opening cannot fill that opening, even if its first print has offset two.
 The first whole aligned opportunity and its block end are prospective facts
 recomputed under incoming notices using the original emission. Same-clock
@@ -174,6 +187,8 @@ first-use contradiction. Incoming support/restriction/active-origin stops
 precede expiry; economic failure and embargo also retain their incoming order.
 The independent pending scan stops at its first incurred disposition and
 compares time and phase, preserving complete history and cancellations.
+It independently retains eligible replacement clocks and scans past ignored
+emissions, including an ignored emission at the first printed opening.
 
 The open is the first positive-volume print under the disclosed bucket-time
 idealization. Source offsets are retained; opening mark age is floored at zero
@@ -219,6 +234,14 @@ while the flatten obligation remains. Unknown support stops at its actual
 encounter; uncertainty beyond cutoff does not invalidate a fulfilled flatten.
 A later whole compatible opening beyond cutoff excludes the subsequent break
 from economic projection, even if descriptive labels split that eligible run.
+Projection continues across evidenced short eligible interruptions without a
+whole opening, retaining every long closure whose required flatten is in period.
+Distinct closure starts may share one required opening. Held/no-print execution
+latches one failure per start, ordered by occurrence then start, without duplicate
+fees. A supported print closes once; flat accounts incur no missed-sale failure.
+Later notices cannot rewrite incurred failures; prospective rescission can remove
+unincurred ones. The short account retains earlier obligations and its terminal
+fee; a longer unavailable held prefix retains its entry fee and unresolved size.
 
 At a boundary: finish the outgoing candle under its old rule; stop at exclusive
 end; otherwise install incoming calendar/rules, mark an existing position at the

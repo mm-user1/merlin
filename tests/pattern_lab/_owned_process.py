@@ -106,7 +106,9 @@ class OwnedProcesses:
                 _check(self.api.GetProcessTimes(self.handles[parent],*[ctypes.byref(x) for x in parent_times]),'parent generation times')
                 birth=(parent_times[0].dwHighDateTime<<32)|parent_times[0].dwLowDateTime
                 death=(parent_times[1].dwHighDateTime<<32)|parent_times[1].dwLowDateTime
-                _check(birth<created and (parent_status==258 or created<death),'child outside owned parent generation')
+                facts=f'parentPid={parent} childPid={pid} parentBirth={birth} childBirth={created} parentDeath={death} parentWait={parent_status}'
+                if not birth<created:raise OwnershipError('parentBirth < childBirth failed: '+facts)
+                if parent_status==0 and not created<death:raise OwnershipError('childBirth < parentDeath failed: '+facts)
             if pid in self.handles:
                 previous=next(r for r in reversed(self.records) if r['pid']==pid and 'creationTime' in r)
                 if previous['creationTime']==created:
@@ -148,15 +150,17 @@ class OwnedProcesses:
         if status==258:return True
         raise OwnershipError(f'PID {pid}: unknown wait status {status}')
 
-    def terminate(self,pid,timeout=10):
+    def terminate(self,pid,timeout=10,*,deadline=None):
+        if deadline is None:deadline=time.monotonic()+timeout
         if not self.alive(pid):return
         handle=self.handles[pid]
+        remaining=lambda:max(0,int((deadline-time.monotonic())*1000))
         if not self.api.TerminateProcess(handle,97):
             error=ctypes.get_last_error()
             # Termination of a launcher can race its already terminating child.
-            if self.api.WaitForSingleObject(handle,int(timeout*1000))!=0:
+            if self.api.WaitForSingleObject(handle,remaining())!=0:
                 raise OwnershipError(f'PID {pid}: termination denied {error}; generation not signaled')
-        else:_check(self.api.WaitForSingleObject(handle,int(timeout*1000))==0,'owned termination timeout')
+        else:_check(self.api.WaitForSingleObject(handle,remaining())==0,'owned termination timeout')
 
     def memory(self):
         total=0
@@ -168,11 +172,11 @@ class OwnedProcesses:
                 _check(ok,'owned memory query');total+=counters.working
         return total
 
-    def cleanup(self,timeout=10):
-        deadline=time.monotonic()+timeout
+    def cleanup(self,timeout=10,*,deadline=None):
+        if deadline is None:deadline=time.monotonic()+timeout
         errors=[]
         for pid in reversed(self.handles):
-            try:self.terminate(pid,timeout=max(0,deadline-time.monotonic()))
+            try:self.terminate(pid,deadline=deadline)
             except OwnershipError as exc:errors.append(str(exc))
         survivors=[]
         for pid in self.handles:

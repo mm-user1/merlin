@@ -27,7 +27,7 @@ def test_owned_generation_termination():
 
 def test_cleanup_attempts_all_owned_generations():
     registry=object.__new__(OwnedProcesses);registry.handles={1:1,2:2};seen=[]
-    def denied(pid,timeout):
+    def denied(pid,deadline):
         seen.append(pid);raise OwnershipError('denied')
     registry.terminate=denied;registry.alive=lambda pid:True
     with pytest.raises(OwnershipError,match='survivors'):registry.cleanup()
@@ -61,8 +61,13 @@ def test_opened_child_requires_generation_bound_parent(case):
         assert registry.capture(12,parent=11)
         assert registry.handles[12]==33 and closed==[]
     else:
-        with pytest.raises(OwnershipError):registry.capture(12,parent=11)
+        with pytest.raises(OwnershipError) as refusal:registry.capture(12,parent=11)
         assert closed==[33] and 12 not in registry.handles
+        if case in ('parentBornLater','equalBirth','equalDeath'):
+            message=str(refusal.value)
+            assert ('childBirth < parentDeath' if case=='equalDeath' else 'parentBirth < childBirth') in message
+            assert all(key in message for key in ('parentPid=11','childPid=12','parentBirth=','childBirth=100','parentDeath=','parentWait='))
+            assert 'WinError' not in message
     assert terminated==[]
 
 
@@ -158,3 +163,27 @@ def test_acquired_handle_guard_covers_every_transfer(fault):
     elif fault in ('record','registry'):assert reg.handles=={} and calls==[200,300] and len(reg.records)==1
     else:assert reg.handles=={20:200} and calls==[300]
     reg.close();assert not reg.handles
+
+
+@pytest.mark.parametrize('allowed,delay,stage',[(True,2,'terminate'),(False,2,'terminate'),(True,2,'observe'),(False,2,'observe'),(True,1,'terminate'),(False,1,'terminate'),(True,.25,'terminate')])
+def test_owned_wait_uses_absolute_remaining_deadline(monkeypatch,allowed,delay,stage):
+    import ctypes
+    from types import SimpleNamespace
+    from . import _owned_process as owned
+    now=[0.0];waits=[];terminated=[]
+    registry=object.__new__(OwnedProcesses);registry.handles={11:22,33:44}
+    def wait(handle,millis):
+        waits.append((handle,now[0],millis))
+        if stage=='observe' and not terminated:now[0]=delay
+        return 0 if handle in terminated else 258
+    def terminate(handle,status):
+        terminated.append(handle)
+        if stage=='terminate':now[0]=delay
+        ctypes.set_last_error(5)
+        return allowed
+    registry.api=SimpleNamespace(WaitForSingleObject=wait,TerminateProcess=terminate)
+    monkeypatch.setattr(owned,'time',SimpleNamespace(monotonic=lambda:now[0]))
+    registry.cleanup(deadline=1)
+    assert sorted(terminated)==[22,44]
+    assert all(ms==0 for _,clock,ms in waits if clock>=1)
+    if delay<1:assert (44,.25,750) in waits and (22,.25,750) in waits

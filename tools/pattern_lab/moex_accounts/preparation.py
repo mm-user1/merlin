@@ -41,11 +41,8 @@ def _frames(raw,start,end,warmup):
                     current=full[hi]
                     if current['eligible'] and ((max(end,current['start'])+c.STEP-1)//c.STEP)*c.STEP+c.STEP<=current['end']:break
                     if current['state']=='closed':
-                        first=hi
-                        while first>0 and full[first-1]['state']=='closed' and full[first-1]['end']==full[first]['start']:first-=1
                         while hi+1<len(full) and full[hi+1]['state']=='closed' and full[hi]['end']==full[hi+1]['start']:hi+=1
                         upper=max(upper,full[hi]['end'])
-                        if full[hi]['end']-full[first]['start']>=c.DAY:break
                         if hi+1==len(full) or full[hi]['end']!=full[hi+1]['start']:break
                     s=full[hi+1]
                     if s['state'] not in ('covered','closed'):break
@@ -106,7 +103,9 @@ def _selected_cause(frame,state,coverage,bucket,end,reason,row):
         bad=next(p for p in parts if p['start']<=cursor<p['end'])
         windows=[(cursor,bad['end'])]
     elif reason=='unsupported':
-        bad=next(p for p in parts if len(p['owners'])!=1 or not p['owners'][0][1] or p['coverage']!='covered')
+        # A sufficient single defect takes priority over a closed/eligible pair.
+        bad=next((p for p in parts if len(p['owners'])!=1 or p['owners'][0][1] and p['coverage']!='covered'),None)
+        if bad is None:bad=next(p for p in parts if not p['owners'][0][1])
         owners=bad['owners']
         if len(owners)==1 and owners[0][1] and bad['coverage']!='covered':return None
         windows=[(bad['start'],bad['end'])]
@@ -123,6 +122,41 @@ def _selected_cause(frame,state,coverage,bucket,end,reason,row):
         if bad['coverage']!='covered' and bad['owners']==expected:return None
         windows=[(bad['start'],bad['end'])]
     return windows
+
+
+def _cause_history(context,windows,detection):
+    """Grouped publications with only local, continuously withdrawn memberships."""
+    clocks=sorted({r['knownAt'] for d in context['calendar']['dates'] for r in d['revisions']
+                   if r['knownAt'] is not None and r['knownAt']<=detection})
+    prior={};withdrawn=set()
+    for clock in clocks:
+        state=calendar.snapshot(context,clock)
+        for index,(a,b) in enumerate(windows):
+            for day,revision in state.items():
+                present=any(p['start']<b and a<p['end'] for p in revision['components'])
+                key=(index,day)
+                if present:withdrawn.discard(key)
+                elif prior.get(key,False):withdrawn.add(key)
+                prior[key]=present
+        yield clock,state,withdrawn
+
+
+def _missing_witnesses(state,withdrawn,index,a,b):
+    """Local withdrawal first per date, otherwise a qualifying fixed edge.
+
+    A fragment edge must adjoin this window. A declared extent may establish a
+    more distant omission. Neither arbitrary text nor remote publication dates
+    establish locality. Sorting selects structural facts, never publication age.
+    """
+    witnesses={(day,0,a,b) for i,day in withdrawn if i==index}
+    for day,revision in state.items():
+        if any(p['start']<b and a<p['end'] for p in revision['components']):continue
+        scope=revision['dateScope'];covers=scope is not None and scope['start']<=a and b<=scope['end']
+        left=max((p['end'] for p in revision['components'] if p['end']<=a),default=None)
+        right=min((p['start'] for p in revision['components'] if p['start']>=b),default=None)
+        if left is not None and (covers or left==a):witnesses.add((day,1,0,left))
+        if right is not None and (covers or right==b):witnesses.add((day,1,1,right))
+    return witnesses
 
 
 def _calendar_loss(raw,frames,start,end):
@@ -159,12 +193,18 @@ def _calendar_loss(raw,frames,start,end):
     if windows is None or mode=='reconstructedZeroLatency':return dict(bucket=bucket,reason=reason,knownAt=None)
     def signature(snapshot):
         return tuple(tuple((p['start'],p['end'],p['owners']) for p in _source_parts(snapshot,[],a,b)) for a,b in windows)
-    selected_fact=signature(state)
-    announcements={r['knownAt'] for d in context['calendar']['dates'] for r in d['revisions'] if r['knownAt'] is not None}
+    selected_fact=signature(state);withdrawn=set()
+    for _,_,withdrawn in _cause_history(context,windows,detection):pass
+    witnesses={}
+    for index,(a,b) in enumerate(windows):
+        if all(not part[2] for part in selected_fact[index]):
+            candidates=_missing_witnesses(state,withdrawn,index,a,b)
+            if not candidates:return dict(bucket=bucket,reason=reason,knownAt=None)
+            witnesses[index]=min(candidates)
     present=False;known=None
-    for clock in sorted({0,*(t for t in announcements if t<=detection)}):
-        matches=signature(calendar.snapshot(context,clock))==selected_fact
-        if matches and not present:known=clock if clock in announcements else None
+    for clock,snapshot,withdrawn in _cause_history(context,windows,detection):
+        matches=signature(snapshot)==selected_fact and all(witness in _missing_witnesses(snapshot,withdrawn,index,*windows[index]) for index,witness in witnesses.items())
+        if matches and not present:known=clock
         if not matches:known=None
         present=matches
     return dict(bucket=bucket,reason=reason,knownAt=known)

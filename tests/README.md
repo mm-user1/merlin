@@ -23,6 +23,16 @@ crash cases. Coordinator-death tests kill the marker-identified
 lock owner, reacquire the guard while its identified orphan remains alive, then
 clean all owned generations. Production pool teardown and POSIX behavior remain
 unchanged. Command-backend denial/race controls remain alongside native tests.
+Logical ancestry refusals report the failed strict birth/death comparison,
+parent/child PIDs, generation times and parent wait state, without a stale native
+error. Equality still refuses. Cleanup passes one absolute deadline through all
+handles and recomputes remaining wait milliseconds after native calls, rounding
+down to zero at exhaustion. A denied termination preserves its original error.
+
+`test_moex_accounts_obligations.py` covers independently eligible replacement,
+local missing-window publication, single-defect precedence and separate closure
+failures sharing an opening. It includes literal financial/failure inventories,
+resealed counterexamples and representative direct/spawn/codec equality.
 
 The v3 `test_moex_accounts_revisions.py` and
 `test_moex_accounts_schedule_evidence.py` preserve the independent reviewer
@@ -51,6 +61,16 @@ The caller accepts only a matching receipt and zero exit observed within that
 same total deadline, recording run ID, elapsed observation, exit and receipt hash.
 Receipt positivity alone is insufficient; injected failures remain failed inner
 gates with separate enclosing cleanup assertions.
+The caller binds its actual invocation, selectors/native mode, case/thread settings
+and independently captured nonempty source inventory to the receipt. It checks
+finite ordered phase clocks, exact limits, integer sampled resource values,
+original payload exit and final source equality. Fast roots still require a real
+resource sample. Failed sample-handle closes remain retryable cleanup-only
+obligations. Success requires explicit empty registry, launch/job and sample
+inventories, timed writer proof and confirmed removal of invocation-owned scratch.
+Read, parse and hash the same primary receipt bytes once; later review rehashes
+them against the caller record. Expected-negative preflights independently prove
+their particular injected failure, invocation/source binding and timely cleanup.
 Denied/unknown native prerequisites block dependent crash runs without a skip
 or machine-setting change. Job containment does not prove individual ancestry.
 Pass `--keep-temp` before the runner's `--`, so it cannot remove scratch first.
