@@ -5,7 +5,7 @@ from fractions import Fraction
 import pandas as pd
 from data_provider import moex_data as data,moex_calendar as calendar
 from moex_execution import contracts as c
-from moex_execution.schedule import normalized,scheduled_eligible
+from moex_execution.schedule import normalized,scheduled_eligible,encounters
 
 
 def _frames(raw,start,end,warmup):
@@ -40,17 +40,18 @@ def _frames(raw,start,end,warmup):
                 while hi+1<len(full) and full[hi]['end']==full[hi+1]['start']:
                     current=full[hi]
                     if current['eligible'] and ((max(end,current['start'])+c.STEP-1)//c.STEP)*c.STEP+c.STEP<=current['end']:break
+                    if current['state']=='closed':
+                        first=hi
+                        while first>0 and full[first-1]['state']=='closed' and full[first-1]['end']==full[first]['start']:first-=1
+                        while hi+1<len(full) and full[hi+1]['state']=='closed' and full[hi]['end']==full[hi+1]['start']:hi+=1
+                        upper=max(upper,full[hi]['end'])
+                        if full[hi]['end']-full[first]['start']>=c.DAY:break
+                        if hi+1==len(full) or full[hi]['end']!=full[hi+1]['start']:break
                     s=full[hi+1]
                     if s['state'] not in ('covered','closed'):break
                     opening=((max(end,s['start'])+c.STEP-1)//c.STEP)*c.STEP
                     if s['eligible'] and opening+c.STEP<=s['end']:break
                     hi+=1;upper=max(upper,s['end'])
-                    if s['state']=='closed' and s['end']-s['start']>=c.DAY:
-                        # The complete continuous closure is retained. Its edge
-                        # is not a reopening unless positively witnessed.
-                        if hi+1<len(full) and full[hi+1]['start']==s['end'] and scheduled_eligible(full[hi+1]):
-                            hi+=1;upper=full[hi]['start']+1
-                        break
                 if full[hi]['state']=='closed' and hi+1<len(full) and full[hi+1]['start']==full[hi]['end'] and scheduled_eligible(full[hi+1]):
                     hi+=1;upper=full[hi]['start']+1
                 segments=[{**{k:v for k,v in s.items() if not k.startswith('_')},'start':max(lower,s['start']),'end':min(upper,s['end'])} for s in full[lo:hi+1] if s['start']<upper and lower<s['end']]
@@ -72,6 +73,58 @@ def _frames(raw,start,end,warmup):
     return result
 
 
+def _source_parts(state,coverage,start,end):
+    """Transient structural owners and coverage; descriptive text is excluded."""
+    declared=[];points={start,end}
+    for day,revision in sorted(state.items()):
+        runs=calendar.runs(revision)
+        for part in revision['components']:
+            a,b=max(start,part['start']),min(end,part['end'])
+            if a>=b:continue
+            reference=next((r['start'] for r in runs if r['start']<=part['start']<r['end']),None) if part['eligible'] else None
+            declared.append((a,b,(day,part['eligible'],reference)));points.update((a,b))
+    for cov in coverage:
+        if cov['start']<end and cov['end']>start:points.update((max(start,cov['start']),min(end,cov['end'])))
+    result=[];points=sorted(points)
+    for a,b in zip(points,points[1:]):
+        owners=tuple(owner for x,y,owner in declared if x<=a and b<=y)
+        covered=next((p['state'] for p in coverage if p['start']<=a and b<=p['end']),'unknown')
+        if result and result[-1]['owners']==owners and result[-1]['coverage']==covered:result[-1]['end']=b
+        else:result.append(dict(start=a,end=b,owners=owners,coverage=covered))
+    return result
+
+
+def _selected_cause(frame,state,coverage,bucket,end,reason,row):
+    """Select fixed local source windows for the winning encounter category."""
+    parts=_source_parts(state,coverage,bucket,end)
+    projected=[s for s in frame['segments'] if s['start']<end and s['end']>bucket] if frame else []
+    if reason=='unknown':
+        cursor=bucket
+        for span in projected:
+            if span['start']>cursor:break
+            cursor=max(cursor,span['end'])
+        bad=next(p for p in parts if p['start']<=cursor<p['end'])
+        windows=[(cursor,bad['end'])]
+    elif reason=='unsupported':
+        bad=next(p for p in parts if len(p['owners'])!=1 or not p['owners'][0][1] or p['coverage']!='covered')
+        owners=bad['owners']
+        if len(owners)==1 and owners[0][1] and bad['coverage']!='covered':return None
+        windows=[(bad['start'],bad['end'])]
+        if len(owners)==1 and not owners[0][1]:
+            # A closed piece is harmless while the entire bucket is closed.
+            other=next(p for p in parts if len(p['owners'])!=1 or p['owners'][0][1])
+            windows.append((other['start'],other['end']))
+    elif reason=='mixed':
+        first=parts[0];other=next(p for p in parts if p['owners']!=first['owners'])
+        windows=[(first['start'],first['end']),(other['start'],other['end'])]
+    else:
+        expected=((row['tradingDate'],True,row['blockStart']),) if row else ()
+        bad=next((p for p in parts if p['owners']!=expected),parts[0])
+        if bad['coverage']!='covered' and bad['owners']==expected:return None
+        windows=[(bad['start'],bad['end'])]
+    return windows
+
+
 def _calendar_loss(raw,frames,start,end):
     """One direct calendar loss, independently of decisions or financial state.
 
@@ -89,10 +142,10 @@ def _calendar_loss(raw,frames,start,end):
             status=next((r['status'] for r in frame['dispositions'] if r['time']==bucket),'unclassified')
             if status!='usable':return status
         return None
-    times={start,*rows}
-    for frame in frames:
-        times.add(frame['knownAt'])
-        for s in frame['segments']:times.update((s['start'],s['end'],s['start']//c.STEP*c.STEP))
+    times={start,*rows,*(r['end'] for r in raw['rows'])}
+    for index,frame in enumerate(frames):
+        until=frames[index+1]['knownAt'] if index+1<len(frames) else end
+        times.update(encounters(frame,max(start,frame['knownAt']),until))
     selected=None
     for clock in sorted(t for t in times if start<=t<end):
         frame=next((f for f in reversed(frames) if f['knownAt']<=clock),None)
@@ -101,30 +154,19 @@ def _calendar_loss(raw,frames,start,end):
     if selected is None:return None
     detection,bucket,reason=selected
     context=raw['context'];mode=context['calendar']['mode']
+    state=calendar.snapshot(context,detection)
+    windows=_selected_cause(frame,state,context['coverage'],bucket,min(end,bucket+c.STEP),reason,rows.get(bucket))
+    if windows is None or mode=='reconstructedZeroLatency':return dict(bucket=bucket,reason=reason,knownAt=None)
+    def signature(snapshot):
+        return tuple(tuple((p['start'],p['end'],p['owners']) for p in _source_parts(snapshot,[],a,b)) for a,b in windows)
+    selected_fact=signature(state)
     announcements={r['knownAt'] for d in context['calendar']['dates'] for r in d['revisions'] if r['knownAt'] is not None}
-    previous=None;known=None
+    present=False;known=None
     for clock in sorted({0,*(t for t in announcements if t<=detection)}):
-        state=calendar.snapshot(context,clock)
-        parts=normalized(calendar.segments(state,context['coverage'],bucket,bucket+c.STEP))
-        frame=dict(segments=parts,dispositions=[])
-        if bucket in rows:
-            status=calendar.classify(pd.DataFrame([rows[bucket]],columns=data.COLUMNS),state,parts)[0]
-            frame['dispositions']=[dict(time=bucket,status=status)]
-        current=category(frame,bucket)
-        # An absent schedule beyond its declared extent retains the existing
-        # account 'unknown' classifier, rather than inventing an explicit span.
-        components=[p for revision in state.values() for p in revision['components']]
-        if not components or min(p['start'] for p in components)>bucket or max(p['end'] for p in components)<bucket+c.STEP:current='unknown'
-        bad=next((s for s in parts if s['state'] not in ('covered','closed') or current=='unsupported' and not s['eligible']),parts[0])
-        if current=='mixed':
-            bad=next(s for s in parts if (s['tradingDate'],s['blockStart'])!=(parts[0]['tradingDate'],parts[0]['blockStart']))
-        fact=(max(bucket,bad['start']),min(end,bad['end']),bad['state'],bad['eligible'],bad['tradingDate'],bad['blockStart'])
-        reference=(rows[bucket]['tradingDate'],rows[bucket]['blockStart']) if bucket in rows and current in ('calendar_reference_unavailable','eligibilityBoundary') else None
-        signature=(current,fact,reference) if current is not None else None
-        if signature!=previous:
-            calendar_cause=bad['state'] in ('closed','ambiguous') or bad['reason'] in ('calendarUnmentioned','calendarOwnership') or current in ('mixed','calendar_reference_unavailable','eligibilityBoundary')
-            known=clock if calendar_cause and clock in announcements and mode=='evidencedAnnouncements' else None
-            previous=signature
+        matches=signature(calendar.snapshot(context,clock))==selected_fact
+        if matches and not present:known=clock if clock in announcements else None
+        if not matches:known=None
+        present=matches
     return dict(bucket=bucket,reason=reason,knownAt=known)
 
 

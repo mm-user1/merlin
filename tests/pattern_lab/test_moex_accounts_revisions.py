@@ -3,6 +3,9 @@ import json
 from copy import deepcopy
 from pathlib import Path
 import pytest
+import pandas as pd
+from data_provider import moex_calendar, moex_data
+from data_provider.errors import DataError
 from tests.pattern_lab._moex_account_helpers import T, STEP, H, decision, market, phase, policy, prepared, revisions
 from tests.pattern_lab.test_moex_accounts_validation import reseal
 from moex_execution import AccountError, PreparedAccount, execute, validate
@@ -83,24 +86,6 @@ def test_wire_overlong_integer_error():
     raw = b'{"schema":"moex.account-input.v3","capital":' + b'9' * 4500 + b'}'
     with pytest.raises(AccountError):
         PreparedAccount(raw)
-
-"""Paired schedule checks and strict reader preservation on released local fixtures."""
-import json
-from pathlib import Path
-import pandas as pd
-import pytest
-from tests.pattern_lab._moex_account_helpers import T, STEP, H, decision, market, phase, prepared, revisions
-from tests.pattern_lab.test_moex_accounts_validation import reseal
-from moex_execution import AccountError, execute, validate
-from data_provider import moex_calendar, moex_data
-from data_provider.errors import DataError
-MIN = 60000
-
-def verdict(account, result):
-    try:
-        return validate(account, result)
-    except AccountError as error:
-        return str(error)
 
 def test_revision_shortens_first_block(tmp_path):
     shortened = [phase(T, T + 2 * STEP), phase(T + 2 * STEP, T + 3 * STEP, False, 'pause'), phase(T + 3 * STEP, T + 4 * H)]

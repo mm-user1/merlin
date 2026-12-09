@@ -117,16 +117,22 @@ the smallest `(availableAt, start, end, id)`. Activation order does not choose i
 The required economic `calendarSupportLoss` is null or one bounded record:
 `bucket`, direct calendar `reason`, and establishing `knownAt` (nullable).
 Preparation finds the first unconditional calendar support loss from guarded
-snapshots, independently of decisions or money, then compares only that affected
-bucket through announcement history. It preserves the first publication of the
-current uninterrupted cause, ignoring descriptive relabels; restoration followed
-by withdrawal establishes a new cause. Reconstructed/static unannounced loss
+snapshots, independently of decisions or money. At encounter it selects the
+earliest sufficient structural cause within the winning category: projected
+hole, unsupported state/eligibility, incompatible owners, then row disposition.
+It compares that fixed local fact through grouped announcement history. Owner
+sets and both sides of relational causes are transient facts, not serialized
+history. Another defect temporarily outranking this one does not reset its
+publication; restoration or responsible-owner replacement does. Descriptive
+labels do not establish provenance. Reconstructed/static unannounced loss
 has null publication; an evidenced zero remains zero. Execution and validation
 derive their stops independently and use this record only on an exact bucket and
 reason match. A higher-priority stop can leave it unused. The compact document
 binds this fact but cannot authenticate historical publication from a digest:
 raw-history truth is checked at guarded preparation, not independently replayed
 from an already prepared document.
+Reconstructed mode refuses a nonnull publication at admission even when a
+higher-priority stop would leave the witness unused.
 
 Provenance retains SHA-256 reader/generation IDs, validated card financial
 references, timeframe, 1–128 coverage source references and excluded restrictions.
@@ -163,6 +169,11 @@ notices precede expiry. Extensions and shortenings apply until a disposition is
 incurred; later restoration cannot revive an expired order. Eligible spans merge
 only with compatible coverage, trading date and block ownership. Reason labels
 alone do not split a block, and obsolete internal clocks do not split coverage.
+An incoming expiry is already incurred before a same-clock decision-phase
+first-use contradiction. Incoming support/restriction/active-origin stops
+precede expiry; economic failure and embargo also retain their incoming order.
+The independent pending scan stops at its first incurred disposition and
+compares time and phase, preserving complete history and cancellations.
 
 The open is the first positive-volume print under the disclosed bucket-time
 idealization. Source offsets are retained; opening mark age is floored at zero
@@ -172,6 +183,15 @@ time, a present zero-volume row or an explicit unsupported restriction stops
 authoritative continuation even while flat. A later quote cannot restore an
 unknown exposure path. In-period contradictory notices preserve earlier-as-of
 actions but stop at discovery; mid-bucket halts cannot certify later OHLC touches.
+Support encounters include each effective frame's activation/account start,
+both literal segment endpoints and each endpoint's aligned floor, plus row
+opens/ends and action clocks. Thus an announced edge at minute 17 invalidates
+the empty 15–20 bucket at 15; a restoration at 16 cannot undo that stop.
+Outgoing supported effects precede incoming loss and cutoff remains exclusive.
+Structural arithmetic avoids enumerating long empty ranges. Revised coverage
+must tile each consumed fact contiguously, including every interior adjacency,
+and preserve its state, eligibility, date and block owner. Public v3 disjoint
+spans remain admissible; a hole discovered in consumed support stops at discovery.
 
 Continuously explicit closures >=24 hours trigger flatten at the last scheduled
 whole eligible opening. No weekday shortcut or inference from absent trades.
@@ -188,6 +208,11 @@ retains a mandatory diagnostic exit and withholds completion. Late announcements
 act prospectively and distinguish no remaining opportunity from a missed known
 obligation. Reconstructed calendars disclose their retrospective assumption.
 All adjoining explicit closed components count toward the continuous duration.
+Source segments and consumed coverage retain their actual trading-date/block
+owners and as-of clocks. Duration folding is separate: projection follows the
+entire relevant connected closure across owner changes, even when its first
+piece already lasts 24 hours. Unknown support or an eligible minute breaks the
+continuous-closure proof.
 A confirmed closure edge is not a reopening: only positive immediately adjoining
 unambiguous eligibility proves one. `policyFailures[].reopen` is null otherwise,
 while the flatten obligation remains. Unknown support stops at its actual

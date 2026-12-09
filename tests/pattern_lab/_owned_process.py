@@ -43,7 +43,16 @@ class OwnedProcesses:
         }
         for name,(args,result) in signatures.items():
             fn=getattr(self.api,name);fn.argtypes=args;fn.restype=result
-        self.handles={};self.records=[]
+        self.handles={};self.records=[];self.cleanup_only={}
+
+    def _release(self,handle,operation):
+        """Closing authority only: rejected handles never become process authority."""
+        if not hasattr(self,'cleanup_only'):self.cleanup_only={}
+        try:_check(self.api.CloseHandle(handle),operation)
+        except BaseException as exc:
+            self.cleanup_only[handle]=repr(exc)
+            raise
+        else:self.cleanup_only.pop(handle,None)
 
     def snapshot(self):
         handle=self.api.CreateToolhelp32Snapshot(2,0)
@@ -56,7 +65,7 @@ class OwnedProcesses:
                 ok=self.api.Process32NextW(handle,ctypes.byref(entry))
             _check(ctypes.get_last_error()==18,'process snapshot completion')
             return result
-        finally:_check(self.api.CloseHandle(handle),'close snapshot')
+        finally:self._release(handle,'close snapshot')
 
     def capture(self,pid,*,handle=None,parent=None):
         """Roots use a retained creation handle; descendants require live ancestry."""
@@ -76,15 +85,13 @@ class OwnedProcesses:
             captured=w.HANDLE();current=self.api.GetCurrentProcess()
             _check(self.api.DuplicateHandle(current,int(handle),current,ctypes.byref(captured),0,False,2),'duplicate creation handle')
             captured=captured.value
-        stamps=[w.FILETIME() for _ in range(4)]
-        try:_check(self.api.GetProcessTimes(captured,*[ctypes.byref(x) for x in stamps]),'owned creation time')
-        except BaseException as exc:
-            if not self.api.CloseHandle(captured):raise OwnershipError('rejected generation handle close failed') from exc
-            raise
-        created=(stamps[0].dwHighDateTime<<32)|stamps[0].dwLowDateTime
-        if handle is None:
-            parent_times=[w.FILETIME() for _ in range(4)]
-            try:
+        transferred=False;primary=None;operation='close rejected generation'
+        try:
+            stamps=[w.FILETIME() for _ in range(4)]
+            _check(self.api.GetProcessTimes(captured,*[ctypes.byref(x) for x in stamps]),'owned creation time')
+            created=(stamps[0].dwHighDateTime<<32)|stamps[0].dwLowDateTime
+            if handle is None:
+                parent_times=[w.FILETIME() for _ in range(4)]
                 # The discovery map predates OpenProcess and can name a different
                 # generation. Bracket a fresh map inside this handle's lifetime.
                 confirmed=self.snapshot()
@@ -100,17 +107,30 @@ class OwnedProcesses:
                 birth=(parent_times[0].dwHighDateTime<<32)|parent_times[0].dwLowDateTime
                 death=(parent_times[1].dwHighDateTime<<32)|parent_times[1].dwLowDateTime
                 _check(birth<created and (parent_status==258 or created<death),'child outside owned parent generation')
-            except BaseException as exc:
-                if not self.api.CloseHandle(captured):raise OwnershipError('rejected generation handle close failed') from exc
+            if pid in self.handles:
+                previous=next(r for r in reversed(self.records) if r['pid']==pid and 'creationTime' in r)
+                if previous['creationTime']==created:
+                    operation='close duplicate generation';return False
+                _check(self.api.CloseHandle(self.handles[pid]),'close signaled prior generation')
+                del self.handles[pid]
+            before=len(self.records)
+            try:
+                self.records.append(dict(pid=pid,parent=parent,creationTime=created,retainedCreationHandle=handle is not None))
+                self.handles[pid]=captured
+            except BaseException:
+                if self.handles.get(pid)==captured:del self.handles[pid]
+                del self.records[before:]
                 raise
-        if pid in self.handles:
-            previous=next(r for r in reversed(self.records) if r['pid']==pid and 'creationTime' in r)
-            if previous['creationTime']==created:
-                _check(self.api.CloseHandle(captured),'close duplicate generation');return False
-            _check(self.api.CloseHandle(self.handles[pid]),'close signaled prior generation')
-        self.handles[pid]=captured
-        self.records.append(dict(pid=pid,parent=parent,creationTime=created,retainedCreationHandle=handle is not None))
-        return True
+            transferred=True
+            return True
+        except BaseException as exc:
+            primary=exc;raise
+        finally:
+            if not transferred:
+                try:self._release(captured,operation)
+                except BaseException as exc:
+                    if primary is not None:raise OwnershipError(f'{primary}; {exc}') from primary
+                    raise
 
     def refresh(self):
         parents=self.snapshot()
@@ -163,7 +183,11 @@ class OwnedProcesses:
 
     def close(self):
         errors=[]
-        for pid,handle in self.handles.items():
-            if not self.api.CloseHandle(handle):errors.append(pid)
-        self.handles.clear()
+        for pid,handle in list(self.handles.items()):
+            try:_check(self.api.CloseHandle(handle),'close retained generation')
+            except BaseException as exc:errors.append((pid,handle,repr(exc)))
+            else:del self.handles[pid]
+        for handle in list(getattr(self,'cleanup_only',{})):
+            try:self._release(handle,'retry cleanup-only handle')
+            except BaseException as exc:errors.append((None,handle,repr(exc)))
         if errors:raise OwnershipError(f'handle close failures: {errors}')

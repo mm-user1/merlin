@@ -13,6 +13,9 @@ Windows real worker tests use `_owned_process.py` only in test/support code:
 retained creation handles and verified live descendant generations, native wait,
 finite owned termination, all-survivor cleanup and explicit query/denial errors.
 Bootstrap with explicit fake-only node IDs before the native test in that module.
+Every acquired handle stays guarded through metadata and record/registry transfer.
+Failed closes remain retryable; rejected handles are cleanup-only obligations
+and grant no termination authority. Final close removes successes individually.
 Discovered handles require a fresh successful snapshot followed by a live wait
 on the same handle and strict parent-generation bounds; a stale PID hint is not
 authority. Then prove actual observation/containment/termination before worker
@@ -35,6 +38,19 @@ emptiness alone does not establish writer completion. Close admission, require
 the original root signaled and a successful zero-active-process job query before
 removing a resolved task-owned scratch directory. Keep observation, termination,
 query, close, receipt and removal errors, with one shared cleanup deadline.
+The caller supplies one monotonic origin before launch/setup/inventory. For
+total D, reserve C=min(15,D/4) for cleanup and R=min(2,D/10) for receipt output:
+execution ends at origin+D-C-R, cleanup at origin+D-R, total at origin+D.
+Sample after observations, including root completion and zero active count;
+exact-boundary observations qualify, late proof retains scratch. Continue
+independent cleanup after errors without granting fresh waits. Synchronous
+native calls are not claimed to be hard-preemptible.
+The gate's complete receipt is provisional (`checksPassedBeforeWrite`). It may
+exit zero only after successful write/close and a timely post-write observation.
+The caller accepts only a matching receipt and zero exit observed within that
+same total deadline, recording run ID, elapsed observation, exit and receipt hash.
+Receipt positivity alone is insufficient; injected failures remain failed inner
+gates with separate enclosing cleanup assertions.
 Denied/unknown native prerequisites block dependent crash runs without a skip
 or machine-setting change. Job containment does not prove individual ancestry.
 Pass `--keep-temp` before the runner's `--`, so it cannot remove scratch first.

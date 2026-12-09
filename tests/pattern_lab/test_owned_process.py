@@ -100,3 +100,61 @@ def test_discovery_race_requires_confirmed_native_absence(error,present):
         assert registry.capture(12) is False and registry.records[-1]['state']=='absentBeforeCapture'
     else:
         with pytest.raises(OwnershipError):registry.capture(12)
+
+
+@pytest.mark.parametrize('old_ok,new_ok,same',[(True,True,False),(False,True,False),(False,False,False),(True,False,True)])
+def test_transfer_cleanup_retains_failed_closes(old_ok,new_ok,same):
+    from types import SimpleNamespace
+    reg=object.__new__(OwnedProcesses);reg.handles={10:100,20:200};reg.records=[dict(pid=20,creationTime=5 if same else 1)]
+    calls=[];retry=[False]
+    def times(handle,birth,death,*unused):
+        birth._obj.dwLowDateTime={100:2,300:5}[handle];return True
+    def close(handle):
+        calls.append(handle);return retry[0] or {100:True,200:old_ok,300:new_ok}[handle]
+    reg.snapshot=lambda:{20:10}
+    reg.api=SimpleNamespace(WaitForSingleObject=lambda h,ms:0 if h==200 else 258,
+        OpenProcess=lambda *a:300,GetProcessTimes=times,CloseHandle=close)
+    if old_ok and new_ok:
+        assert reg.capture(20,parent=10) and reg.handles[20]==300
+    else:
+        with pytest.raises(OwnershipError):reg.capture(20,parent=10)
+        assert reg.handles[20]==200
+        assert 300 in calls
+        assert (300 in reg.cleanup_only)==(not new_ok)
+        # A rejected handle never permits termination, even if close failed.
+        assert 300 not in reg.handles.values()
+    if not old_ok or not new_ok:
+        with pytest.raises(OwnershipError):reg.close()
+        assert 10 not in reg.handles  # successes removed individually
+    else:reg.close()
+    retry[0]=True;before=len(calls);reg.close()
+    assert not reg.handles and not getattr(reg,'cleanup_only',{})
+    if not old_ok:assert 200 in calls[before:]
+    if not new_ok:assert 300 in calls[before:]
+
+
+@pytest.mark.parametrize('fault',['proof','metadata','record','registry','duplicate','none'])
+def test_acquired_handle_guard_covers_every_transfer(fault):
+    from types import SimpleNamespace
+    class Records(list):
+        def append(self,value):
+            super().append(value)
+            if fault=='record':raise ValueError('record transfer')
+    class Handles(dict):
+        def __setitem__(self,key,value):
+            super().__setitem__(key,value)
+            if fault=='registry':raise ValueError('registry transfer')
+    reg=object.__new__(OwnedProcesses);reg.handles=Handles({20:200})
+    reg.records=Records([] if fault=='metadata' else [dict(pid=20,creationTime=5 if fault=='duplicate' else 1)])
+    calls=[]
+    def duplicate(current,handle,destination,out,*unused):out._obj.value=300;return True
+    def times(handle,birth,*unused):birth._obj.dwLowDateTime=5;return fault!='proof'
+    reg.api=SimpleNamespace(WaitForSingleObject=lambda *a:0,GetCurrentProcess=lambda:-1,DuplicateHandle=duplicate,
+        GetProcessTimes=times,CloseHandle=lambda h:calls.append(h) or True)
+    if fault in ('duplicate','none'):assert reg.capture(20,handle=900,parent=10)==(fault=='none')
+    else:
+        with pytest.raises((OwnershipError,ValueError,StopIteration)):reg.capture(20,handle=900,parent=10)
+    if fault=='none':assert reg.handles=={20:300} and calls==[200]
+    elif fault in ('record','registry'):assert reg.handles=={} and calls==[200,300] and len(reg.records)==1
+    else:assert reg.handles=={20:200} and calls==[300]
+    reg.close();assert not reg.handles

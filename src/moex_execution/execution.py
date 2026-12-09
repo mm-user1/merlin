@@ -1,7 +1,7 @@
 """One chronological, exact-integer account sweep. No broker cash settlement."""
 from fractions import Fraction
 from .contracts import STEP,DAY,RESULT,FINANCIAL,PreparedAccount,require,bounded_json,digest
-from .schedule import normalized,append_coverage,scheduled_eligible
+from .schedule import normalized,append_coverage,scheduled_eligible,encounters
 
 
 def frame_at(doc,time):
@@ -64,8 +64,7 @@ def execute(prepared):
     for r in doc['rules']:times.add(r['effectiveAt'])
     for index,f in enumerate(doc['frames']):
         until=doc['frames'][index+1]['knownAt'] if index+1<len(doc['frames']) else end
-        candidates={f['knownAt']}
-        for s in f['segments']:candidates.update((s['start'],s['end'],(s['start']//STEP)*STEP))
+        candidates=encounters(f,max(start,f['knownAt']),until)
         for b in breaks(f):candidates.update(v for v in b.values() if v is not None)
         times.update(t for t in candidates if f['knownAt']<=t<until)
     for r in doc['restrictions']:times.add(max(start,r['start'],r['knownAt']))
@@ -152,7 +151,7 @@ def execute(prepared):
             for fact in coverage:
                 a,b=fact['start'],fact['end']
                 parts=parts_at(frame,a,b)
-                if not parts or parts[0]['start']>a or parts[-1]['end']<b or any(
+                if not parts or parts[0]['start']>a or parts[-1]['end']<b or any(x['end']!=y['start'] for x,y in zip(parts,parts[1:])) or any(
                         p['state']!=fact['state'] or p['eligible']!=fact['eligible'] or
                         p['tradingDate']!=fact['tradingDate'] or p['blockStart']!=fact['blockStart'] for p in parts):
                     stop(t,a,b,'laterCalendarContradiction',frame['knownAt']);break

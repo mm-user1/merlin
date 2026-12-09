@@ -5,7 +5,7 @@ not an executor replay, establish admission, earliest exits and financial facts.
 """
 from fractions import Fraction
 from .contracts import STEP, DAY, RESULT, PHASES, FINANCIAL, PreparedAccount, require, closed, bounded_json, digest, result_document
-from .schedule import normalized,append_coverage,scheduled_eligible
+from .schedule import normalized,append_coverage,scheduled_eligible,encounters
 
 
 def _rule(doc, time):
@@ -68,8 +68,7 @@ def _boundaries(doc):
     for row in doc['rows']:times.update((row['time'],row['end']))
     for index,frame in enumerate(doc['frames']):
         until=doc['frames'][index+1]['knownAt'] if index+1<len(doc['frames']) else end
-        values={frame['knownAt']}
-        for segment in frame['segments']:values.update((segment['start'],segment['end'],segment['start']//STEP*STEP))
+        values=encounters(frame,max(start,frame['knownAt']),until)
         for closure in _closures(frame):values.update(v for v in closure if v is not None)
         times.update(v for v in values if frame['knownAt']<=v<until)
     for r in doc['restrictions']:times.add(max(start,r['knownAt'],r['start']))
@@ -105,7 +104,7 @@ def validate(prepared, result):
         if frame is not last_frame:
             for fact in consumed:
                 spans=[] if frame is None else [s for s in frame['segments'] if s['start']<fact['end'] and fact['start']<s['end']]
-                if not spans or spans[0]['start']>fact['start'] or spans[-1]['end']<fact['end'] or any(any(s[k]!=fact[k] for k in ('state','eligible','tradingDate','blockStart')) for s in spans):
+                if not spans or spans[0]['start']>fact['start'] or spans[-1]['end']<fact['end'] or any(a['end']!=b['start'] for a,b in zip(spans,spans[1:])) or any(any(s[k]!=fact[k] for k in ('state','eligible','tradingDate','blockStart')) for s in spans):
                     contradiction=fact;break
             last_frame=frame
         restriction=next((r for r in doc['restrictions'] if r['knownAt']<=time and max(start,r['start'])<=time and r['end']>start),None)
@@ -270,16 +269,22 @@ def validate(prepared, result):
         next_decision=next((x['emittedAt'] for x in doc['decisions'] if x['emittedAt']>t),end)
         # Reassess the prospective deadline at each effective boundary. A
         # disposition ends this scan permanently; later snapshots cannot revive it.
-        expiry=cancel_at=end;opportunities=[]
+        stop_key=(limit,PHASES[unsupported[6]]) if unsupported else (end,PHASES['terminal'])
+        event=end;why='periodEnd';opportunities=[]
         for clock in boundaries:
             if clock<t:continue
-            if clock>=min(limit,end):break
+            if clock>=end:break
+            if (clock,PHASES['incoming'])>=stop_key:
+                event=limit;why='unavailablePrefix';break
             frame=_frame(doc,clock)
-            if _embargo(frame,clock):cancel_at=clock;break
+            failure=next((x for x in breaches if (x['time'],PHASES[x['phase']])<=(clock,PHASES['incoming'])),None)
+            if failure:event=failure['time'];why='economicFailure';break
+            if _embargo(frame,clock):event=clock;why='longBreakEmbargo';break
             block=next((s for s in normalized(frame['segments']) if s['state']=='covered' and s['eligible'] and
                 ((max(s['start'],t)+STEP-1)//STEP)*STEP+STEP<=s['end']),None)
-            if block is not None and clock>=block['end']:expiry=clock;break
-            if clock>=next_decision:break
+            if block is not None and clock>=block['end']:event=clock;why='emptyFirstBlock';break
+            if (clock,PHASES['decision'])>=stop_key:event=limit;why='unavailablePrefix';break
+            if clock>=next_decision:event=clock;why='replaced';break
             row=rows.get(clock)
             if row is not None and _support(frame,clock,row)=='covered':opportunities=[row];break
         if opportunities:
@@ -294,8 +299,6 @@ def validate(prepared, result):
                 distance=abs(row['open']-d['stop'])
                 require(o['actualStopDistance']==distance and o['rewardRisk']==[abs(d['target']-row['open']),distance],'actual bracket facts')
         else:
-            event=min(expiry,next_decision,cancel_at,limit,end)
-            why='unavailablePrefix' if event==limit and unsupported else 'longBreakEmbargo' if event==cancel_at and cancel_at<end else 'emptyFirstBlock' if event==expiry and expiry<end else 'replaced' if event==next_decision and next_decision<end else 'periodEnd'
             require(o['actionAt']==event and o['reason']==why and o['status']==('expired' if why=='emptyFirstBlock' else 'cancelled'),'pending lifetime/cancellation')
 
     # Inspect every held opening/close and financial change, independently of

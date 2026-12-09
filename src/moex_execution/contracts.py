@@ -253,6 +253,7 @@ def admit(value):
     require(clocks==sorted(set(clocks)),'ordered calendar frames')
     a=value['assurance'];closed(a,'kind provider overlapChecked tailChecked omissionAssumption calendarMode','execution assurance')
     require(a['kind'] in ('syntheticDeclared','providerRelativeReconstructed') and a['calendarMode'] in ('reconstructedZeroLatency','evidencedAnnouncements'),'assurance model')
+    require(a['calendarMode']!='reconstructedZeroLatency' or loss is None or loss['knownAt'] is None,'reconstructed calendar publication must be null')
     require(a['overlapChecked'] is True and a['tailChecked'] is True,'coverage checks')
     text(a['provider'],'provider');text(a['omissionAssumption'],'omission assumption')
     for r in value['restrictions']:
