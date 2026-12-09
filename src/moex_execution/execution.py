@@ -1,6 +1,7 @@
 """One chronological, exact-integer account sweep. No broker cash settlement."""
 from fractions import Fraction
 from .contracts import STEP,DAY,RESULT,FINANCIAL,PreparedAccount,require,bounded_json,digest
+from .schedule import normalized,append_coverage,scheduled_eligible
 
 
 def frame_at(doc,time):
@@ -31,11 +32,8 @@ def bucket_kind(frame,time,row=None):
 def breaks(frame):
     """Only explicitly continuous closed spans establish the elapsed threshold."""
     if not frame:return []
-    groups=[];runs=[]
-    for s in frame['segments']:
-        if runs and runs[-1]['end']==s['start'] and all(runs[-1][k]==s[k] for k in ('state','eligible','tradingDate','blockStart')):
-            runs[-1]['end']=s['end']
-        else:runs.append(dict(s))
+    groups=[];runs=normalized(frame['segments'])
+    for s in runs:
         if s['state']=='closed':
             if groups and groups[-1][1]==s['start']:groups[-1][1]=s['end']
             else:groups.append([s['start'],s['end']])
@@ -51,7 +49,8 @@ def breaks(frame):
                 if candidate>=s['start'] and bucket_kind(frame,candidate)=='covered':
                     flatten=candidate;break
             cursor=s['start']
-        result.append(dict(flatten=flatten,start=a,reopen=b))
+        reopen=b if any(s['start']==b and scheduled_eligible(s) for s in runs) else None
+        result.append(dict(flatten=flatten,start=a,reopen=reopen))
     return result
 
 
@@ -114,9 +113,9 @@ def execute(prepared):
             entryPrice=position['entryPrice'],exitPrice=price,gross=gross,fees=position['entryFee']+fee,net=gross-position['entryFee']-fee,reasons=reasons,synthetic=synthetic))
         position=None;state(t,phase+'AfterFee',rule)
 
-    def stop(t,a,b,reason,known=None,target=None,phase='incoming'):
+    def stop(t,a,b,reason,known='encounter',target=None,phase='incoming'):
         nonlocal stopped
-        unavailable.append(dict(detectedAt=t,detectedPhase=phase,start=a,end=b,reason=reason,knownAt=t if known is None else known,
+        unavailable.append(dict(detectedAt=t,detectedPhase=phase,start=a,end=b,reason=reason,knownAt=t if known=='encounter' else known,
             targetId=target,lastSupportedTime=last_time,lastSupportedPhase=last_phase))
         stopped=True;cancel(t,'unavailablePrefix',phase)
 
@@ -163,7 +162,7 @@ def execute(prepared):
             if restriction['knownAt']<=t and restriction['start']<end and max(start,restriction['start'])<=t and restriction['end']>start:
                 stop(t,max(start,restriction['start']),min(end,restriction['end']),'unsupportedExecution:'+restriction['reason'],restriction['knownAt']);break
         if stopped:break
-        for origin in active_origins.values():
+        for origin in sorted(active_origins.values(),key=lambda o:(o['availableAt'],o['start'],o['end'],o['id'])):
             conflict=origin['contradiction']
             if conflict and conflict['knownAt']<=t:
                 stop(t,origin['start'],origin['end'],'releasedTargetContradiction',conflict['knownAt'],origin['id']);break
@@ -172,11 +171,16 @@ def execute(prepared):
             stop(t,t,min(end,t+STEP),'financialRuleUnavailable');break
         kind=bucket_kind(frame,(t//STEP)*STEP,rows.get((t//STEP)*STEP))
         if kind not in ('covered','closed'):
-            stop(t,(t//STEP)*STEP,min(end,(t//STEP)*STEP+STEP),kind);break
+            bucket=(t//STEP)*STEP;known=t
+            if kind!='zeroVolume':
+                loss=doc['calendarSupportLoss']
+                require(loss is not None and (loss['bucket'],loss['reason'])==(bucket,kind),'applicable calendar support evidence required')
+                known=loss['knownAt'];require(known is None or known<=t,'calendar publication after detection')
+            stop(t,bucket,min(end,bucket+STEP),kind,known);break
         if t%STEP==0:used[t]=kind
         known_breaks=breaks(frame)
-        embargo=next((b for b in known_breaks if (b['flatten'] if b['flatten'] is not None else b['start'])<=t<b['reopen']),None)
-        reopened=max((b['reopen'] for b in known_breaks if b['reopen']<=t),default=0)
+        embargo=next((b for b in known_breaks if (b['flatten'] if b['flatten'] is not None else b['start'])<=t and (b['reopen'] is None or t<b['reopen'])),None)
+        reopened=max((b['reopen'] for b in known_breaks if b['reopen'] is not None and b['reopen']<=t),default=0)
         eligible_open=row is not None and kind=='covered'
         if position:
             if eligible_open:mark=row['open'];source=t+row['firstOffset']*60000
@@ -190,14 +194,10 @@ def execute(prepared):
                 mandatory=True
                 a=embargo['flatten']
                 reason='lateKnownBreakNoOpportunity' if a is None or t>a and frame['knownAt']>a else 'missedLongBreakFlatten' if t==a and not eligible_open else None
-                if reason and not any(p['start']==embargo['start'] and p['reopen']==embargo['reopen'] for p in policy_failures):
+                if reason and not any(p['start']==embargo['start'] for p in policy_failures):
                     policy_failures.append(dict(reason=reason,time=t,phase='incoming',**embargo))
         if pending:
-            eligible=[]
-            for s in frame['segments'] if frame else []:
-                if s['eligible'] and s['end']>pending['emittedAt']:
-                    if eligible and eligible[-1]['end']==s['start'] and eligible[-1]['blockStart']==s['blockStart']:eligible[-1]['end']=s['end']
-                    else:eligible.append(dict(s))
+            eligible=[s for s in normalized(frame['segments']) if s['state']=='covered' and s['eligible']]
             first=next((s for s in eligible if ((max(s['start'],pending['emittedAt'])+STEP-1)//STEP)*STEP+STEP<=s['end']),None)
             if first and t>=first['end']:
                 dispositions[pending['id']].update(status='expired',reason='emptyFirstBlock',actionAt=t)
@@ -246,7 +246,7 @@ def execute(prepared):
         for part in parts_at(frame,t,next_time):
             fact={k:part[k] for k in ('state','eligible','tradingDate','blockStart')}
             fact.update(start=max(t,part['start']),end=min(next_time,part['end']),knownAt=frame['knownAt'])
-            if fact['start']<fact['end']:coverage.append(fact)
+            if fact['start']<fact['end']:append_coverage(coverage,fact)
     for d in doc['decisions']:
         if d['id'] not in dispositions:
             dispositions[d['id']]=dict(id=d['id'],status='unprocessed',reason='unavailablePrefix',actionAt=unavailable[0]['detectedAt'])

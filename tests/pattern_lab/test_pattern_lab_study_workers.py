@@ -1436,8 +1436,8 @@ def test_killing_the_coordinator_releases_the_pack_and_publishes_nothing(tmp_pat
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     owned: list[int] = [process.pid]
-    if os.name=='nt':_owned_native.capture(process.pid,handle=process._handle)
     try:
+        if os.name=='nt':_owned_native.capture(process.pid,handle=process._handle)
         assert wait_until(lambda: marker.is_file() and child_ready.is_file(), timeout=120.0), (
             "the fixture coordinator never reported its child"
         )
@@ -1467,8 +1467,14 @@ def test_killing_the_coordinator_releases_the_pack_and_publishes_nothing(tmp_pat
         assert not any(pack.glob("**/*.tmp*"))
     finally:
         # Every owned PID is cleaned up even if one cleanup operation fails.
-        if os.name=='nt':_owned_native.cleanup()
-        else:force_kill_all(owned)
+        try:
+            if os.name=='nt':_owned_native.cleanup()
+            else:force_kill_all(owned)
+        finally:
+            # Original Popen creation handle remains authoritative even if
+            # registry admission failed before the root was registered.
+            if process.poll() is None:process.terminate()
+            process.wait(timeout=10)
         try:
             process.wait(timeout=30.0)
         except subprocess.TimeoutExpired:  # pragma: no cover - already killed

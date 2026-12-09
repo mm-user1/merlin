@@ -13,12 +13,13 @@ DAY=86_400_000
 MAX_STAMP=4_102_444_800_000
 MAX_ROWS=2_000_000
 MAX_BYTES=8*1024*1024
-SCHEMA='moex.account-input.v2'
-RESULT='moex.account-result.v2'
+SCHEMA='moex.account-input.v3'
+RESULT='moex.account-result.v3'
+CALENDAR_LOSSES=('unknown','unsupported','mixed','coverage_unavailable','calendar_reference_unavailable','eligibilityBoundary','unclassified')
 PHASES={name:i for i,name in enumerate(('initial','coverageEnd','bucketEnd','bucketEndAfterFee','close','terminal','terminalAfterFee','incoming','decision','open','openAfterFee','entry','entryAfterFee'))}
 FINANCIAL=('longInitial','shortInitial','longMaintenance','shortMaintenance','fee')
 # Fixed closure: file content is read, never imported from the research application.
-SOURCES=tuple('src/moex_execution/'+n+'.py' for n in ('__init__','contracts','execution','validation'))+(
+SOURCES=tuple('src/moex_execution/'+n+'.py' for n in ('__init__','contracts','execution','validation','schedule'))+(
     'tools/pattern_lab/moex_accounts/__init__.py','tools/pattern_lab/moex_accounts/preparation.py',
     'tools/pattern_lab/moex_accounts/job.py','tools/pattern_lab/study/workers.py',
     'tools/pattern_lab/__init__.py','tools/pattern_lab/study/__init__.py',
@@ -63,7 +64,8 @@ def sequence(value,where,maximum=MAX_ROWS,minimum=0):
 
 
 def references(value,where,maximum,minimum=1):
-    for ref in sequence(value,where,maximum,minimum):text(ref,where)
+    for ref in sequence(value,where,maximum,minimum):
+        text(ref,where);require(ref==ref.strip(),where+': trimmed reference required')
 
 
 def restriction(value):
@@ -133,7 +135,7 @@ def economic(value):return {k:v for k,v in value.items() if k not in ('inputId',
 
 def admit(value):
     version(value,SCHEMA)
-    closed(value,'schema instrument period capital reserve risk rows frames targets decisions rules restrictions assurance sources provenance inputId','prepared account')
+    closed(value,'schema instrument period capital reserve risk rows frames targets decisions rules restrictions assurance sources provenance inputId calendarSupportLoss','prepared account')
     sha256(value['inputId'],'input identity')
     require(type(value['sources']) is dict,'source inventory')
     require(value['sources']==implementation(),'required implementation source inventory mismatch')
@@ -156,6 +158,14 @@ def admit(value):
     maturity_end=int(datetime.combine(maturity+timedelta(days=1),datetime.min.time(),timezone.utc).timestamp()*1000)
     require(p['warmupStart']>=listing_ms and i['supportedUntil']<=maturity_end,'dated card/supported interval disagreement')
     require((p['end']-p['warmupStart'])//STEP<=MAX_ROWS,'account interval cap')
+    loss=value['calendarSupportLoss']
+    if loss is not None:
+        closed(loss,'bucket reason knownAt','calendar support loss')
+        integer(loss['bucket'],'support bucket')
+        require(loss['bucket']%STEP==0 and loss['bucket']<p['end'] and loss['bucket']+STEP>p['start'],'support bucket bounds')
+        require(loss['reason'] in CALENDAR_LOSSES,'direct calendar loss category')
+        optional_integer(loss['knownAt'],'support publication')
+        require(loss['knownAt'] is None or loss['knownAt']<p['end'],'exclusive support publication')
     integer(value['capital'],'capital',1,10**18);integer(value['reserve'],'reserve',0,10**18)
     risk=value['risk'];closed(risk,'numerator denominator','risk')
     integer(risk['numerator'],'risk numerator',1,10**9);integer(risk['denominator'],'risk denominator',1,10**9)
@@ -227,8 +237,7 @@ def admit(value):
             closed(s,'start end eligible reason tradingDate sourceRefs','scoped schedule')
             integer(s['start'],'schedule start');integer(s['end'],'schedule end');require(s['start']<s['end'] and type(s['eligible']) is bool,'schedule bounds')
             text(s['reason'],'schedule reason');text(s['tradingDate'],'schedule date')
-            require(type(s['sourceRefs']) is list and len(s['sourceRefs'])<=64,'schedule attribution')
-            for ref in s['sourceRefs']:text(ref,'schedule source')
+            references(s['sourceRefs'],'schedule source',64,0)
         previous=-1
         for s in frame['segments']:
             closed(s,'start end state reason tradingDate blockStart eligible','calendar segment')
@@ -273,7 +282,7 @@ class PreparedAccount:
         raw=getattr(self,'raw',None)
         require(type(raw) is bytes and len(raw)<=MAX_BYTES,'owned bounded prepared bytes required')
         try:value=json.loads(raw)
-        except (json.JSONDecodeError,UnicodeDecodeError,RecursionError) as exc:raise AccountError('invalid prepared JSON bytes') from exc
+        except (ValueError,UnicodeDecodeError,RecursionError) as exc:raise AccountError('invalid prepared JSON bytes') from exc
         version(value,SCHEMA)
         require(bounded_json(value)==raw,'canonical prepared bytes required')
         return admit(value)
@@ -368,7 +377,9 @@ def result_document(value):
     for item in value['unavailable']:
         closed(item,'detectedAt detectedPhase start end reason knownAt targetId lastSupportedTime lastSupportedPhase','unavailable')
         require(item['detectedPhase'] in ('incoming','decision','terminal'),'discovery phase')
-        for key in ('detectedAt','start','end','knownAt','lastSupportedTime'):integer(item[key],key)
+        for key in ('detectedAt','start','end','lastSupportedTime'):integer(item[key],key)
+        optional_integer(item['knownAt'],'knownAt')
+        require(item['knownAt'] is not None or item['reason'] in CALENDAR_LOSSES,'unclocked direct calendar loss only')
         if item['targetId'] is not None:text(item['targetId'],'unavailable target')
         text(item['lastSupportedPhase'],'supported phase');require(item['lastSupportedPhase'] in PHASES,'supported phase')
         text(item['reason'],'unavailable reason')
@@ -376,7 +387,8 @@ def result_document(value):
     for item in value['policyFailures']:
         closed(item,'reason time phase flatten start reopen','policy failure')
         require(item['reason'] in ('lateKnownBreakNoOpportunity','missedLongBreakFlatten') and item['phase']=='incoming','policy failure kind')
-        for key in ('time','start','reopen'):integer(item[key],key)
+        for key in ('time','start'):integer(item[key],key)
+        optional_integer(item['reopen'],'reopen')
         optional_integer(item['flatten'],'flatten')
     for item in value['coverage']:
         closed(item,'start end knownAt state eligible tradingDate blockStart','coverage fact')

@@ -5,6 +5,7 @@ not an executor replay, establish admission, earliest exits and financial facts.
 """
 from fractions import Fraction
 from .contracts import STEP, DAY, RESULT, PHASES, FINANCIAL, PreparedAccount, require, closed, bounded_json, digest, result_document
+from .schedule import normalized,append_coverage,scheduled_eligible
 
 
 def _rule(doc, time):
@@ -32,11 +33,8 @@ def _support(frame, time, row):
 
 
 def _closures(frame):
-    spans=[];runs=[]
-    for s in frame['segments'] if frame else []:
-        if runs and runs[-1]['end']==s['start'] and all(runs[-1][k]==s[k] for k in ('state','eligible','tradingDate','blockStart')):
-            runs[-1]['end']=s['end']
-        else:runs.append(dict(s))
+    spans=[];runs=normalized(frame['segments']) if frame else []
+    for s in runs:
         if s['state']=='closed':
             if spans and spans[-1][1]==s['start']:spans[-1][1]=s['end']
             else:spans.append([s['start'],s['end']])
@@ -51,7 +49,8 @@ def _closures(frame):
                 if segment['eligible'] and candidate>=segment['start'] and _support(frame,candidate,None)=='covered':
                     opening=candidate;break
                 cursor=segment['start']
-            out.append((opening,a,b))
+            witness=next((s for s in runs if s['start']==b and scheduled_eligible(s)),None)
+            out.append((opening,a,b if witness is not None else None))
     return out
 
 
@@ -60,7 +59,7 @@ def _key(fill):
 
 
 def _embargo(frame,time):
-    return any((a if a is not None else b)<=time<c for a,b,c in _closures(frame))
+    return any((a if a is not None else b)<=time and (c is None or time<c) for a,b,c in _closures(frame))
 
 
 def _boundaries(doc):
@@ -111,7 +110,7 @@ def validate(prepared, result):
             last_frame=frame
         restriction=next((r for r in doc['restrictions'] if r['knownAt']<=time and max(start,r['start'])<=time and r['end']>start),None)
         kind=_support(frame,bucket,rows.get(bucket))
-        already_bad=next((origins[key] for key in origins if key in activated and origins[key]['contradiction'] and origins[key]['contradiction']['knownAt']<=time),None)
+        already_bad=min((origins[key] for key in activated if origins[key]['contradiction'] and origins[key]['contradiction']['knownAt']<=time),key=lambda o:(o['availableAt'],o['start'],o['end'],o['id']),default=None)
         if contradiction is None and restriction is None and already_bad:
             unsupported=(time,already_bad['start'],already_bad['end'],'releasedTargetContradiction',already_bad['contradiction']['knownAt'],already_bad['id'],'incoming');break
         reason=('laterCalendarContradiction' if contradiction is not None else 'unsupportedExecution:'+restriction['reason'] if restriction else
@@ -120,6 +119,10 @@ def validate(prepared, result):
             a=contradiction['start'] if contradiction is not None else max(start,restriction['start']) if restriction else bucket
             b=contradiction['end'] if contradiction is not None else min(end,restriction['end']) if restriction else min(end,a+STEP)
             known=frame['knownAt'] if contradiction is not None else restriction['knownAt'] if restriction else time
+            if contradiction is None and restriction is None and reason not in ('financialRuleUnavailable','zeroVolume'):
+                publication=doc['calendarSupportLoss']
+                require(publication is not None and publication['bucket']==bucket and publication['reason']==reason,'calendar support witness mismatch')
+                known=publication['knownAt'];require(known is None or known<=time,'publication follows encounter')
             unsupported=(time,a,b,reason,known,None,'incoming');break
         # A released origin is consumed only by an otherwise eligible flat
         # decision. Ledger transitions are checked independently below.
@@ -129,7 +132,7 @@ def validate(prepared, result):
             if _key(fill)>=(time,PHASES['decision']):break
             held=fill['quantity'] if fill['kind']=='entry' else 0
         failure=any((b['time'],PHASES[b['phase']])<(time,PHASES['decision']) for b in result['breaches'])
-        reopened=max((c for _,_,c in _closures(frame) if c<=time),default=0)
+        reopened=max((c for _,_,c in _closures(frame) if c is not None and c<=time),default=0)
         if decision and not held and not failure and not _embargo(frame,time) and decision['originalRelease']>=reopened:
             activated.add(decision['targetId'])
         bad=next((origins[key] for key in origins if key in activated and origins[key]['contradiction'] and origins[key]['contradiction']['knownAt']<=time),None)
@@ -137,7 +140,7 @@ def validate(prepared, result):
             unsupported=(time,bad['start'],bad['end'],'releasedTargetContradiction',bad['contradiction']['knownAt'],bad['id'],'decision');break
         for segment in frame['segments']:
             a,b=max(time,segment['start']),min(boundaries[index+1],segment['end'])
-            if a<b:consumed.append(dict(start=a,end=b,knownAt=frame['knownAt'],**{k:segment[k] for k in ('state','eligible','tradingDate','blockStart')}))
+            if a<b:append_coverage(consumed,dict(start=a,end=b,knownAt=frame['knownAt'],**{k:segment[k] for k in ('state','eligible','tradingDate','blockStart')}))
     require(result['coverage']==consumed,'exact supported interval progression')
     if unsupported:
         require(len(result['unavailable'])==1,'unsupported path must remain unavailable')
@@ -162,7 +165,7 @@ def validate(prepared, result):
         elif f['phase']=='bucketEnd':
             row=rows.get(f['time']-STEP);require(row is not None and f['bucket']==row['time'] and f['time']<=limit,'completed bucket')
             require(not f['synthetic'] and f['markSource']==row['time']+row['lastOffset']*60000,'intrabar source')
-        else:require(f['phase']=='terminal' and f['time']==end and f['synthetic'] and not unsupported,'terminal boundary')
+        else:require(f['phase']=='terminal' and f['time']==end and f['synthetic'] and f['bucket'] is None and not unsupported,'terminal boundary/null bucket')
         fees+=f['fee']
         if f['kind']=='entry':
             require(position is None and f['decisionId'] not in entries and f['phase']=='open' and f['reasons']==['entry'],'entry position transition')
@@ -251,7 +254,7 @@ def validate(prepared, result):
         closed(o,keys,'decision disposition')
         require((o['status']=='entered')==(d['id'] in entries),'complete disposition to entry correspondence')
         t=d['emittedAt'];held=next((e for key,e in entries.items() if e['time']<t and (key not in exits or _key(exits[key])>=(t,PHASES['decision']))),None)
-        closures=_closures(_frame(doc,t));embargo=_embargo(_frame(doc,t),t);reopened=max((b for _,_,b in closures if b<=t),default=0)
+        closures=_closures(_frame(doc,t));embargo=_embargo(_frame(doc,t),t);reopened=max((b for _,_,b in closures if b is not None and b<=t),default=0)
         reason='beforeStart' if t<start else 'unavailablePrefix' if t>=limit else 'held' if held else 'economicFailure' if breaches and (breaches[0]['time'],PHASES[breaches[0]['phase']])<(t,PHASES['decision']) else 'longBreakEmbargo' if embargo else 'staleBeforeReopen' if d['originalRelease']<reopened else None
         if reason:
             require(o==dict(id=d['id'],status='unprocessed' if reason=='unavailablePrefix' else 'ignored',reason=reason,actionAt=start if reason=='beforeStart' else limit if reason=='unavailablePrefix' else t),'decision suppression');continue
@@ -265,17 +268,20 @@ def validate(prepared, result):
         require((o.get('qRisk'),o.get('qFunds'),o.get('quantity'),o.get('unitRisk'))==(qr,qf,q,loss),'frozen sizing facts')
         if not q:require(o['status']=='rejected' and o['reason']=='zeroQuantity' and o['actionAt']==t,'zero sizing');continue
         next_decision=next((x['emittedAt'] for x in doc['decisions'] if x['emittedAt']>t),end)
-        frame=_frame(doc,t);blocks=[]
-        for s in frame['segments'] if frame else []:
-            if s['eligible']:
-                if blocks and blocks[-1][1]==s['start']:blocks[-1][1]=s['end']
-                else:blocks.append([s['start'],s['end']])
-        block=next(((a,b) for a,b in blocks if ((max(a,t)+STEP-1)//STEP)*STEP+STEP<=b),None)
-        expiry=block[1] if block else end
-        opportunities=[r for time,r in sorted(rows.items()) if t<=time<min(limit,expiry,next_decision) and time>=start and _support(_frame(doc,time),time,r)=='covered' and not _embargo(_frame(doc,time),time)]
-        # A prospective embargo cancels before an opening, not merely hides it.
-        cancel_at=next((clock for clock in boundaries if t<=clock<end and _embargo(_frame(doc,clock),clock)),end)
-        opportunities=[r for r in opportunities if r['time']<cancel_at]
+        # Reassess the prospective deadline at each effective boundary. A
+        # disposition ends this scan permanently; later snapshots cannot revive it.
+        expiry=cancel_at=end;opportunities=[]
+        for clock in boundaries:
+            if clock<t:continue
+            if clock>=min(limit,end):break
+            frame=_frame(doc,clock)
+            if _embargo(frame,clock):cancel_at=clock;break
+            block=next((s for s in normalized(frame['segments']) if s['state']=='covered' and s['eligible'] and
+                ((max(s['start'],t)+STEP-1)//STEP)*STEP+STEP<=s['end']),None)
+            if block is not None and clock>=block['end']:expiry=clock;break
+            if clock>=next_decision:break
+            row=rows.get(clock)
+            if row is not None and _support(frame,clock,row)=='covered':opportunities=[row];break
         if opportunities:
             row=opportunities[0];active=_rule(doc,row['time']);fee=q*active['fee']
             rejection='outsideFrozenBand' if not d['bandLow']<=row['open']<=d['bandHigh'] else 'currentAffordability' if b-fee<q*active[side+'Initial']+doc['reserve'] or b-fee<=0 or b-fee<q*active[side+'Maintenance'] else None
@@ -313,10 +319,10 @@ def validate(prepared, result):
             if t>=limit:break
             frame=_frame(doc,t);row=rows.get(t);open_ok=row is not None and _support(frame,t,row)=='covered'
             for a,b,c in _closures(frame):
-                if (a if a is not None else b)<=t<c:
+                if (a if a is not None else b)<=t and (c is None or t<c):
                     mandatory=True
                     failure='lateKnownBreakNoOpportunity' if a is None or t>a and frame['knownAt']>a else 'missedLongBreakFlatten' if t==a and not open_ok else None
-                    if failure and not any(p['start']==b and p['reopen']==c for p in expected_failures):expected_failures.append(dict(reason=failure,time=t,phase='incoming',flatten=a,start=b,reopen=c))
+                    if failure and not any(p['start']==b for p in expected_failures):expected_failures.append(dict(reason=failure,time=t,phase='incoming',flatten=a,start=b,reopen=c))
             if t==entry['time']:continue
             if open_ok:
                 reasons=[];price=row['open']

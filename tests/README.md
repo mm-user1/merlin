@@ -2,7 +2,7 @@
 
 ## Single-series MXI account execution
 
-The v2 `test_moex_accounts_boundaries.py` matrix adds effective-frame rescission,
+The `test_moex_accounts_boundaries.py` matrix adds effective-frame rescission,
 latched failure clocks, span-based last openings, first released-origin use and
 daily completeness withdrawal/restoration, balanced entry/omission refusals,
 phase-correct post-exit-fee debt, exact samples/coverage, scoped provenance and
@@ -12,11 +12,40 @@ the fixed source closure. Five canaries include the −8 RUB post-fee failure.
 Windows real worker tests use `_owned_process.py` only in test/support code:
 retained creation handles and verified live descendant generations, native wait,
 finite owned termination, all-survivor cleanup and explicit query/denial errors.
-Run `test_owned_process.py` first to prove actual observation and termination
-before worker crash cases. Coordinator-death tests kill the marker-identified
+Bootstrap with explicit fake-only node IDs before the native test in that module.
+Discovered handles require a fresh successful snapshot followed by a live wait
+on the same handle and strict parent-generation bounds; a stale PID hint is not
+authority. Then prove actual observation/containment/termination before worker
+crash cases. Coordinator-death tests kill the marker-identified
 lock owner, reacquire the guard while its identified orphan remains alive, then
 clean all owned generations. Production pool teardown and POSIX behavior remain
 unchanged. Command-backend denial/race controls remain alongside native tests.
+
+The v3 `test_moex_accounts_revisions.py` and
+`test_moex_accounts_schedule_evidence.py` preserve the independent reviewer
+witnesses and add effective pending lifetimes, closure versus positive reopening,
+ordered active-origin witnesses, guarded pre-start publication truth, exact
+terminal buckets and provider-family reference rules. Prior v1/v2 compacts must
+be re-prepared from original inputs, never automatically resealed.
+
+For controlled Windows crash gates, use a task-owned external monitor with a
+private non-breakaway, kill-on-close Job Object. Retain original process/thread
+handles, create suspended, assign and confirm containment before resume. Registry
+emptiness alone does not establish writer completion. Close admission, require
+the original root signaled and a successful zero-active-process job query before
+removing a resolved task-owned scratch directory. Keep observation, termination,
+query, close, receipt and removal errors, with one shared cleanup deadline.
+Denied/unknown native prerequisites block dependent crash runs without a skip
+or machine-setting change. Job containment does not prove individual ancestry.
+Pass `--keep-temp` before the runner's `--`, so it cannot remove scratch first.
+
+The controlled per-case watchdog disables pytest's built-in faulthandler
+(`-p no:faulthandler`) and owns one timer in an outer `pytest_runtest_protocol`
+wrapper, from entry through all finalizers. Cancel only after the inner protocol
+returns; retain the log descriptor throughout. Prove a fast pass, successful call
+with stalled finalizer and failed call with stalled finalizer under containment
+before crash tests. Expected inner timeout remains a failed inner receipt; only
+its independent enclosing timeout/zero-writer assertions pass.
 
 `test_moex_accounts_execution.py`, `test_moex_accounts_calendar.py`,
 `test_moex_accounts_validation.py` and `test_moex_accounts_workers.py` cover exact

@@ -78,20 +78,31 @@ class OwnedProcesses:
             captured=captured.value
         stamps=[w.FILETIME() for _ in range(4)]
         try:_check(self.api.GetProcessTimes(captured,*[ctypes.byref(x) for x in stamps]),'owned creation time')
-        except BaseException:
-            self.api.CloseHandle(captured);raise
+        except BaseException as exc:
+            if not self.api.CloseHandle(captured):raise OwnershipError('rejected generation handle close failed') from exc
+            raise
         created=(stamps[0].dwHighDateTime<<32)|stamps[0].dwLowDateTime
         if handle is None:
             parent_times=[w.FILETIME() for _ in range(4)]
             try:
+                # The discovery map predates OpenProcess and can name a different
+                # generation. Bracket a fresh map inside this handle's lifetime.
+                confirmed=self.snapshot()
+                status=self.api.WaitForSingleObject(captured,0)
+                if status==0:
+                    self.records.append(dict(pid=pid,parent=parent,state='exitedBeforeConfirmation',ancestry='unresolved'))
+                    raise OwnershipError('opened generation exited before ancestry confirmation')
+                _check(status==258,'unknown child wait during ancestry confirmation')
+                _check(confirmed.get(pid)==parent,'fresh parent differs from discovery hint')
+                parent_status=self.api.WaitForSingleObject(self.handles[parent],0)
+                _check(parent_status in (0,258),'unknown parent wait during ancestry confirmation')
                 _check(self.api.GetProcessTimes(self.handles[parent],*[ctypes.byref(x) for x in parent_times]),'parent generation times')
                 birth=(parent_times[0].dwHighDateTime<<32)|parent_times[0].dwLowDateTime
                 death=(parent_times[1].dwHighDateTime<<32)|parent_times[1].dwLowDateTime
-                # The parent can exit between snapshots. Its retained generation
-                # still proves ancestry if the child was born within its lifetime.
-                _check(birth<=created and (not death or created<=death),'child outside owned parent generation')
-            except BaseException:
-                self.api.CloseHandle(captured);raise
+                _check(birth<created and (parent_status==258 or created<death),'child outside owned parent generation')
+            except BaseException as exc:
+                if not self.api.CloseHandle(captured):raise OwnershipError('rejected generation handle close failed') from exc
+                raise
         if pid in self.handles:
             previous=next(r for r in reversed(self.records) if r['pid']==pid and 'creationTime' in r)
             if previous['creationTime']==created:
@@ -137,12 +148,17 @@ class OwnedProcesses:
                 _check(ok,'owned memory query');total+=counters.working
         return total
 
-    def cleanup(self):
+    def cleanup(self,timeout=10):
+        deadline=time.monotonic()+timeout
         errors=[]
         for pid in reversed(self.handles):
-            try:self.terminate(pid)
+            try:self.terminate(pid,timeout=max(0,deadline-time.monotonic()))
             except OwnershipError as exc:errors.append(str(exc))
-        survivors=[pid for pid in self.handles if self.alive(pid)]
+        survivors=[]
+        for pid in self.handles:
+            try:
+                if self.alive(pid):survivors.append(pid)
+            except OwnershipError as exc:errors.append(str(exc))
         if errors or survivors:raise OwnershipError(f'cleanup errors={errors}; survivors={survivors}')
 
     def close(self):

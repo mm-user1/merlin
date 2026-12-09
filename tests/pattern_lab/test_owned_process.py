@@ -18,16 +18,52 @@ def test_owned_generation_termination():
         with pytest.raises(OwnershipError,match='no retained'):registry.alive(-1)
     finally:
         try:registry.cleanup()
-        finally:registry.close()
+        finally:
+            try:
+                if process.poll() is None:process.terminate()
+                process.wait(timeout=10)
+            finally:registry.close()
 
 
 def test_cleanup_attempts_all_owned_generations():
     registry=object.__new__(OwnedProcesses);registry.handles={1:1,2:2};seen=[]
-    def denied(pid):
+    def denied(pid,timeout):
         seen.append(pid);raise OwnershipError('denied')
     registry.terminate=denied;registry.alive=lambda pid:True
     with pytest.raises(OwnershipError,match='survivors'):registry.cleanup()
     assert seen==[2,1]
+
+
+@pytest.mark.parametrize('case',[
+    'live','parentExited','replacementParent','parentBornLater','equalBirth',
+    'equalDeath','childExited','missingSnapshot','deniedSnapshot','deniedTimes','unknownWait',
+])
+def test_opened_child_requires_generation_bound_parent(case):
+    import ctypes
+    from types import SimpleNamespace
+    registry=object.__new__(OwnedProcesses);registry.handles={11:22};registry.records=[]
+    closed=[];terminated=[]
+    def snapshot():
+        if case=='deniedSnapshot':raise OwnershipError('denied snapshot')
+        return {} if case=='missingSnapshot' else {12:99 if case=='replacementParent' else 11}
+    registry.snapshot=snapshot
+    def times(handle,birth,death,*unused):
+        if case=='deniedTimes':return False
+        birth._obj.dwLowDateTime=(110 if case=='parentBornLater' else 100 if case=='equalBirth' else 10) if handle==22 else 100
+        death._obj.dwLowDateTime=100 if case=='equalDeath' else 110
+        return True
+    def wait(handle,timeout):
+        if handle==33:return 0 if case=='childExited' else 0xffffffff if case=='unknownWait' else 258
+        return 0 if case in ('parentExited','equalDeath') else 258
+    registry.api=SimpleNamespace(OpenProcess=lambda *a:33,CloseHandle=lambda h:closed.append(h) or True,
+        GetProcessTimes=times,WaitForSingleObject=wait,TerminateProcess=lambda *a:terminated.append(a))
+    if case in ('live','parentExited'):
+        assert registry.capture(12,parent=11)
+        assert registry.handles[12]==33 and closed==[]
+    else:
+        with pytest.raises(OwnershipError):registry.capture(12,parent=11)
+        assert closed==[33] and 12 not in registry.handles
+    assert terminated==[]
 
 
 @pytest.mark.parametrize('status',[0,258,0xffffffff])

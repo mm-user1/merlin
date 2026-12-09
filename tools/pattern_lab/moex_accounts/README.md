@@ -81,7 +81,7 @@ may originate later than its target release, but delivery must never relabel an
 old originating signal as newly released. External formula causality remains the
 caller's responsibility. All bands/brackets must be exactly tick-aligned.
 
-Prepared `moex.account-input.v2` is an immutable canonical bytes value, not a
+Prepared `moex.account-input.v3` is an immutable canonical bytes value, not a
 frozen wrapper around mutable arrays. Documents returned by `.document()` are
 fresh copies. Construction, restore and validation check the nonempty fixed
 implementation inventory. Tick/kopeck arithmetic uses Python integers; decimal
@@ -94,8 +94,8 @@ canonical JSON is capped at 8 MiB with scalar/collection preflight and streamed
 encoding; the example/canary use 1 MiB. Decisions cannot exceed released targets;
 financial/restriction records are capped at 100,000, other rows at provider caps.
 `prepare_document` accepts a decoded dictionary; `PreparedAccount` accepts only
-canonical JSON bytes. Both dispatch the version before checking v2 fields.
-Unaccepted v1 development artifacts must be re-prepared from their original
+canonical JSON bytes. Both dispatch the version before checking v3 fields.
+Unaccepted v1/v2 development artifacts must be re-prepared from their original
 inputs; automatic resealing or compatibility execution is not provided. Nested
 field families are closed and exact: bool cannot substitute for a monetary,
 timestamp, quantity or ratio integer. Negative output debt remains valid.
@@ -111,6 +111,22 @@ stops at first use; a later contradiction stops at discovery. Restoration cannot
 revive a released origin. Held, failed, embargoed, stale and pre-start decisions
 do not activate origins. Input identity binds declared dependencies before any
 execution, independently of whether that execution eventually consumes them.
+When several active origins first become contradicted together, the witness is
+the smallest `(availableAt, start, end, id)`. Activation order does not choose it.
+
+The required economic `calendarSupportLoss` is null or one bounded record:
+`bucket`, direct calendar `reason`, and establishing `knownAt` (nullable).
+Preparation finds the first unconditional calendar support loss from guarded
+snapshots, independently of decisions or money, then compares only that affected
+bucket through announcement history. It preserves the first publication of the
+current uninterrupted cause, ignoring descriptive relabels; restoration followed
+by withdrawal establishes a new cause. Reconstructed/static unannounced loss
+has null publication; an evidenced zero remains zero. Execution and validation
+derive their stops independently and use this record only on an exact bucket and
+reason match. A higher-priority stop can leave it unused. The compact document
+binds this fact but cannot authenticate historical publication from a digest:
+raw-history truth is checked at guarded preparation, not independently replayed
+from an already prepared document.
 
 Provenance retains SHA-256 reader/generation IDs, validated card financial
 references, timeframe, 1–128 coverage source references and excluded restrictions.
@@ -118,6 +134,9 @@ Restrictions are validated with 1–64 source references before partitioning:
 only period-overlapping intervals published before end enter economics. Others
 remain provenance and add no event or sample. Equivalent coverage reference
 labels change full input bytes but preserve input identity and financial output.
+Copied financial/schedule references allow 0–64 entries, coverage 1–128 and
+restrictions 1–64. Each is a trimmed, nonempty string of at most 4096 characters;
+non-ASCII is valid. These rules do not normalize unrelated free-form attribution.
 The fixed source closure includes initialized `study/context.py` as well as the
 execution, preparation, worker-dispatch and provider helpers.
 
@@ -138,6 +157,12 @@ in its first eligible block. Covered-empty slots may pass; a fully empty block
 expires it. Bad price/affordability consumes the attempt. A later flat decision
 replaces pending; a held account ignores entries. A decision after a bucket's
 opening cannot fill that opening, even if its first print has offset two.
+The first whole aligned opportunity and its block end are prospective facts
+recomputed under incoming notices using the original emission. Same-clock
+notices precede expiry. Extensions and shortenings apply until a disposition is
+incurred; later restoration cannot revive an expired order. Eligible spans merge
+only with compatible coverage, trading date and block ownership. Reason labels
+alone do not split a block, and obsolete internal clocks do not split coverage.
 
 The open is the first positive-volume print under the disclosed bucket-time
 idealization. Source offsets are retained; opening mark age is floored at zero
@@ -162,6 +187,13 @@ is stale. Flat covered-empty flatten buckets need no sale. A held missing flatte
 retains a mandatory diagnostic exit and withholds completion. Late announcements
 act prospectively and distinguish no remaining opportunity from a missed known
 obligation. Reconstructed calendars disclose their retrospective assumption.
+All adjoining explicit closed components count toward the continuous duration.
+A confirmed closure edge is not a reopening: only positive immediately adjoining
+unambiguous eligibility proves one. `policyFailures[].reopen` is null otherwise,
+while the flatten obligation remains. Unknown support stops at its actual
+encounter; uncertainty beyond cutoff does not invalidate a fulfilled flatten.
+A later whole compatible opening beyond cutoff excludes the subsequent break
+from economic projection, even if descriptive labels split that eligible run.
 
 At a boundary: finish the outgoing candle under its old rule; stop at exclusive
 end; otherwise install incoming calendar/rules, mark an existing position at the
@@ -187,6 +219,8 @@ earlier breach survive later unavailable coverage. Closing fees are checked even
 when now flat. At exclusive end a still-supported position closes synthetically
 at the last in-period close/carry using the outgoing fee. No price/fee is needed
 for a fully supported flat account. No expiry substitute is implemented.
+Synthetic terminal fills have `bucket=None` exactly; ordinary opening/intrabar
+fills keep their existing bucket relationships.
 
 Financial samples are exhaustive: `initial`; held outgoing `close` or
 `bucketEndAfterFee`; supported `terminalAfterFee`; held `incoming` at an observed
@@ -202,7 +236,7 @@ phase. Contradictions intersect retained intervals, even without price samples.
 
 ## Results and independent validation
 
-`moex.account-result.v2` contains dispositions/cancellations, timed fills, trades,
+`moex.account-result.v3` contains dispositions/cancellations, timed fills, trades,
 sampled states, all failure categories, diagnostic facts and result/input/source
 identities. Authoritative money is **kopecks**, prices are **ticks**, quantities
 are signed whole contracts; return and drawdown use numerator/denominator pairs.
