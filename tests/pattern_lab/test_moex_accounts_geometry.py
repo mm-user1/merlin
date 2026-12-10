@@ -435,3 +435,38 @@ def test_inherited_geometry_can_precede_requested_warmup(tmp_path):
     assert frame['segments'][0]['start']==t(10)
     assert frame['segments'][-1]['end']==t(1476)+1
     assert not result['fills'] and not result['policyFailures'] and result['diagnostic']['equity']==10000000
+
+
+@pytest.mark.parametrize('variant,left', [('one-minute',14),('whole',10),('inherited',5)])
+def test_revise_closed_span_before_short_warmup_predecessor(tmp_path,variant,left):
+    from ._moex_account_helpers import policy, published
+    from tools.pattern_lab.moex_accounts import prepare
+    fragment_start=10 if variant=='whole' else 14
+    original=7 if variant=='whole' else 10
+    docs=[];results=[]
+    for revised in (False,True):
+        def spans(edit):
+            older=original+int(edit)
+            parts=[phase(T,t(older)),phase(t(older),t(fragment_start),False),
+                   phase(t(fragment_start),t(15)),phase(t(15),t(35),False)]
+            if variant=='inherited':
+                return parts+[phase(t(35),t(36)),phase(t(36),t(1476),False),phase(t(1476),t(1500))]
+            return parts+[phase(t(35),t(1500))]
+        notices=[(T,True,spans(False))]+([(t(22),True,spans(True))] if revised else [])
+        item=revisions(market([PRICE],stamp=[T],spans=spans(False),scope=(T,t(1500))),notices)
+        root,key=published(tmp_path/str(revised),item)
+        account=prepare(root,key,start=t(20),end=t(25),warmupStart=t(20),decisions=[],policy=policy())
+        result=execute(account);assert validate(account,result)
+        assert result['diagnostic']['equity']==10000000
+        assert not result['fills'] and not result['unavailable'] and not result['policyFailures']
+        doc=account.document();docs.append(doc);results.append(result)
+        assert all(f['segments'][0]['start']==t(left) for f in doc['frames'])
+        assert all(min(p['start'] for p in f['schedule'])==t(left) for f in doc['frames'])
+        if variant!='inherited':
+            assert [f['knownAt'] for f in doc['frames']]==[T]
+            assert [(r['start'],r['end'],r['knownAt']) for r in result['coverage']]==[(t(20),t(25),T)]
+    sensitive=variant=='inherited'
+    assert (docs[0]['inputId']!=docs[1]['inputId'])==sensitive
+    assert (docs[0]['frames']!=docs[1]['frames'])==sensitive
+    assert ([f['schedule'] for f in docs[0]['frames']]!=[f['schedule'] for f in docs[1]['frames']])==sensitive
+    assert (results[0]['coverage']!=results[1]['coverage'])==sensitive

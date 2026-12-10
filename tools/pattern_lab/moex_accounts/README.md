@@ -275,6 +275,11 @@ The ordered geometry walk clears opening proof at real gaps or ambiguity;
 short or unaligned eligible fragments preserve it, and any later whole scheduled
 opening supersedes it even without prices. Preserve enough predecessor geometry
 for an inherited embargo, including an opening before requested warmup if needed.
+The initial base predecessor contributes no earlier than its own start (the later
+of that start and end minus five minutes). This local clamp prevents a short
+predecessor from pulling unrelated older history into frames and consumed clocks.
+The subsequent proved-opening extension remains free to retain earlier geometry;
+support and attributed schedule use the resulting common bounds before equality.
 Inspection does not imply retention: beyond required base/boundary evidence,
 retain only a relevant full closure and its immediate one-millisecond positive
 reopening witness. A trailing short-pause chain that adds no relevant obligation

@@ -46,6 +46,10 @@ live in `_moex_account_helpers.py`; maintained account tests do not import other
 test modules. Static missing prices remain undated when calendar eligibility
 changes expose them. All expectations use literal clocks/money or same-source
 invariance relations; fresh source IDs need not match historical artifacts.
+Three predecessor pairs additionally fix retained left boundaries at minutes
+14/10/5: short/whole predecessor invariance under unrelated older edits, and
+sensitivity when a proved inherited opening needs the earlier geometry. They check
+frames, attributed schedule, consumed clocks and independently validated money.
 
 The v3 `test_moex_accounts_revisions.py` and
 `test_moex_accounts_schedule_evidence.py` preserve the independent reviewer

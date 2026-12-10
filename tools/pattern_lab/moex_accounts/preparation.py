@@ -30,7 +30,10 @@ def _frames(raw,start,end,warmup):
                 # future closure matters only if its flatten can be in-period.
                 while lo>0 and full[lo-1]['state']=='closed' and full[lo-1]['end']==full[lo]['start']:lo-=1
                 lower=min(warmup,full[lo]['start']) if full[lo]['state']=='closed' else warmup
-                if lo>0 and full[lo]['state']=='closed':lo-=1;lower=min(lower,full[lo]['end']-c.STEP)
+                if lo>0 and full[lo]['state']=='closed':
+                    lo-=1
+                    # Clamp this predecessor's contribution, before proved extension.
+                    lower=min(lower,max(full[lo]['start'],full[lo]['end']-c.STEP))
                 upper=end
                 if full[hi]['state']=='closed':upper=max(end,full[hi]['end'])
                 if full[hi]['eligible']:upper=min(full[hi]['end'],end+c.STEP)
