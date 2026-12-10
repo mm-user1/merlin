@@ -33,6 +33,10 @@ down to zero at exhaustion. A denied termination preserves its original error.
 local missing-window publication, single-defect precedence and separate closure
 failures sharing an opening. It includes literal financial/failure inventories,
 resealed counterexamples and representative direct/spawn/codec equality.
+`test_moex_accounts_geometry.py` separates scheduled whole openings from price
+support, checks guarded and complete-geometry alternative ledgers, retained
+future extent/identity and maximal semantic publication windows. Date-first
+conflicts preserve necessary same-date block comparisons.
 
 The v3 `test_moex_accounts_revisions.py` and
 `test_moex_accounts_schedule_evidence.py` preserve the independent reviewer
@@ -73,6 +77,14 @@ them against the caller record. Expected-negative preflights independently prove
 their particular injected failure, invocation/source binding and timely cleanup.
 Denied/unknown native prerequisites block dependent crash runs without a skip
 or machine-setting change. Job containment does not prove individual ancestry.
+The serial final-group driver calls the actual current-source prerequisite checker
+before any dependent group. Native ownership admission reads the invocation's
+JUnit XML once, checks exactly one passing `tests.pattern_lab.test_owned_process`
+case named `test_owned_generation_termination`, consistent suite counters and no
+skipped/error/failed outcome, and hashes those same bytes. Orphan admission requires
+a strictly positive integer count, excluding bool. Replayed malformed outcomes,
+wrong modules, missing/extra cases and invalid count values must prevent dependent
+dispatch; valid evidence must reach it. Console summaries alone are insufficient.
 Pass `--keep-temp` before the runner's `--`, so it cannot remove scratch first.
 
 The controlled per-case watchdog disables pytest's built-in faulthandler

@@ -123,6 +123,14 @@ hole, unsupported state/eligibility, incompatible owners, then row disposition.
 Within `unsupported`, an independently sufficient unowned, ambiguous or eligible
 coverage interval takes precedence over a closed/eligible relational pair, even
 when the pair is earlier. A uniquely closed interval needs no price coverage.
+At the selected location, the window is maximal and contiguous in the cause's
+necessary facts; incidental price partitions cannot shorten it. Competing owners
+retain the date set, not remote block starts or eligibility flags. Closed/eligible
+pairs retain each responsible date and local eligibility. Mixed and row-reference
+conflicts compare dates first: when dates differ, unrelated block changes do not
+renew the cause; when dates agree, necessary block references remain significant.
+Historical comparisons coalesce adjacent equal reduced facts within those fixed
+windows. Raw history stays guarded and none of these descriptors is serialized.
 It compares that fixed local fact through grouped announcement history. Owner
 sets and both sides of relational causes are transient facts, not serialized
 history. Another defect temporarily outranking this one does not reset its
@@ -226,8 +234,15 @@ All adjoining explicit closed components count toward the continuous duration.
 Source segments and consumed coverage retain their actual trading-date/block
 owners and as-of clocks. Duration folding is separate: projection follows the
 entire relevant connected closure across owner changes, even when its first
-piece already lasts 24 hours. Unknown support or an eligible minute breaks the
+piece already lasts 24 hours. Unknown schedule or an eligible minute breaks the
 continuous-closure proof.
+Schedule geometry is separate from price support. A uniquely owned eligible
+fragment remains scheduled when its prices are unknown, partial or unresolved.
+For geometry only, touching eligible spans coalesce when their date and block
+agree, ignoring price states and labels. The last aligned whole opening is fixed
+before testing whether a supported positive-volume candle can fill it. A known
+owner seam can be traversed but cannot be joined into a bucket; missing/ambiguous
+ownership or a literal gap stops the search. Original support spans remain intact.
 A confirmed closure edge is not a reopening: only positive immediately adjoining
 unambiguous eligibility proves one. `policyFailures[].reopen` is null otherwise,
 while the flatten obligation remains. Unknown support stops at its actual
@@ -236,6 +251,12 @@ A later whole compatible opening beyond cutoff excludes the subsequent break
 from economic projection, even if descriptive labels split that eligible run.
 Projection continues across evidenced short eligible interruptions without a
 whole opening, retaining every long closure whose required flatten is in period.
+Inspection does not imply retention: beyond required base/boundary evidence,
+retain only a relevant full closure and its immediate one-millisecond positive
+reopening witness. A trailing short-pause chain that adds no relevant obligation
+is clipped from both segments and attributed schedule before frame comparison.
+Such irrelevant revisions do not add consumed publication clocks or change the
+economic input ID, although full-generation provenance may differ.
 Distinct closure starts may share one required opening. Held/no-print execution
 latches one failure per start, ordered by occurrence then start, without duplicate
 fees. A supported print closes once; flat accounts incur no missed-sale failure.

@@ -5,7 +5,7 @@ from fractions import Fraction
 import pandas as pd
 from data_provider import moex_data as data,moex_calendar as calendar
 from moex_execution import contracts as c
-from moex_execution.schedule import normalized,scheduled_eligible,encounters
+from moex_execution.schedule import normalized,scheduled_eligible,scheduled_runs,encounters
 
 
 def _frames(raw,start,end,warmup):
@@ -34,24 +34,28 @@ def _frames(raw,start,end,warmup):
                 upper=end
                 if full[hi]['state']=='closed':upper=max(end,full[hi]['end'])
                 if full[hi]['eligible']:upper=min(full[hi]['end'],end+c.STEP)
-                # Retain short adjacent fragments until either a later whole
-                # opening or the next closure is established. Unknown support
-                # is a boundary, never evidence for a continuous long break.
-                while hi+1<len(full) and full[hi]['end']==full[hi+1]['start']:
-                    current=full[hi]
-                    if current['eligible'] and ((max(end,current['start'])+c.STEP-1)//c.STEP)*c.STEP+c.STEP<=current['end']:break
-                    if current['state']=='closed':
-                        while hi+1<len(full) and full[hi+1]['state']=='closed' and full[hi]['end']==full[hi+1]['start']:hi+=1
-                        upper=max(upper,full[hi]['end'])
-                        if hi+1==len(full) or full[hi]['end']!=full[hi+1]['start']:break
-                    s=full[hi+1]
-                    if s['state'] not in ('covered','closed'):break
-                    opening=((max(end,s['start'])+c.STEP-1)//c.STEP)*c.STEP
-                    if s['eligible'] and opening+c.STEP<=s['end']:break
-                    hi+=1;upper=max(upper,s['end'])
-                if full[hi]['state']=='closed' and hi+1<len(full) and full[hi+1]['start']==full[hi]['end'] and scheduled_eligible(full[hi+1]):
-                    hi+=1;upper=full[hi]['start']+1
-                segments=[{**{k:v for k,v in s.items() if not k.startswith('_')},'start':max(lower,s['start']),'end':min(upper,s['end'])} for s in full[lo:hi+1] if s['start']<upper and lower<s['end']]
+                # Inspect schedule geometry, but retain only relevant closures
+                # and their immediate positive reopening witnesses. A trailing
+                # short-pause chain must not introduce an economic dependency.
+                geometry=scheduled_runs(full)
+                pos=next(i for i,s in enumerate(geometry) if s['start']<=full[hi]['start']<s['end'])
+                while pos<len(geometry):
+                    current=geometry[pos]
+                    if scheduled_eligible(current):
+                        opening=((max(end,current['start'])+c.STEP-1)//c.STEP)*c.STEP
+                        if opening+c.STEP<=current['end']:break
+                    elif current['state']=='closed':
+                        beginning=pos
+                        while beginning>0 and geometry[beginning-1]['state']=='closed' and geometry[beginning-1]['end']==geometry[beginning]['start']:beginning-=1
+                        while pos+1<len(geometry) and geometry[pos+1]['state']=='closed' and geometry[pos]['end']==geometry[pos+1]['start']:pos+=1
+                        edge=geometry[pos]['end']
+                        if geometry[beginning]['start']<end or edge-geometry[beginning]['start']>=c.DAY:
+                            upper=max(upper,edge)
+                            if pos+1<len(geometry) and geometry[pos+1]['start']==edge and scheduled_eligible(geometry[pos+1]):upper=max(upper,edge+1)
+                    else:break
+                    if pos+1==len(geometry) or geometry[pos]['end']!=geometry[pos+1]['start']:break
+                    pos+=1
+                segments=[{**s,'start':max(lower,s['start']),'end':min(upper,s['end'])} for s in full[lo:] if s['start']<upper and lower<s['end']]
             else:segments=[]
         evidence=calendar.segments(state,context['coverage'],warmup,end)
         statuses=calendar.classify(rows,state,evidence)
@@ -95,6 +99,7 @@ def _selected_cause(frame,state,coverage,bucket,end,reason,row):
     """Select fixed local source windows for the winning encounter category."""
     parts=_source_parts(state,coverage,bucket,end)
     projected=[s for s in frame['segments'] if s['start']<end and s['end']>bucket] if frame else []
+    kind='reference'
     if reason=='unknown':
         cursor=bucket
         for span in projected:
@@ -102,6 +107,7 @@ def _selected_cause(frame,state,coverage,bucket,end,reason,row):
             cursor=max(cursor,span['end'])
         bad=next(p for p in parts if p['start']<=cursor<p['end'])
         windows=[(cursor,bad['end'])]
+        kind='dates'
     elif reason=='unsupported':
         # A sufficient single defect takes priority over a closed/eligible pair.
         bad=next((p for p in parts if len(p['owners'])!=1 or p['owners'][0][1] and p['coverage']!='covered'),None)
@@ -109,19 +115,36 @@ def _selected_cause(frame,state,coverage,bucket,end,reason,row):
         owners=bad['owners']
         if len(owners)==1 and owners[0][1] and bad['coverage']!='covered':return None
         windows=[(bad['start'],bad['end'])]
+        kind='dates'
         if len(owners)==1 and not owners[0][1]:
             # A closed piece is harmless while the entire bucket is closed.
             other=next(p for p in parts if len(p['owners'])!=1 or p['owners'][0][1])
             windows.append((other['start'],other['end']))
+            kind='eligibility'
     elif reason=='mixed':
         first=parts[0];other=next(p for p in parts if p['owners']!=first['owners'])
         windows=[(first['start'],first['end']),(other['start'],other['end'])]
+        if first['owners'][0][0]!=other['owners'][0][0]:kind='eligibility'
     else:
         expected=((row['tradingDate'],True,row['blockStart']),) if row else ()
         bad=next((p for p in parts if p['owners']!=expected),parts[0])
         if bad['coverage']!='covered' and bad['owners']==expected:return None
         windows=[(bad['start'],bad['end'])]
-    return windows
+        if row and tuple(o[0] for o in bad['owners'])!=(row['tradingDate'],):kind='eligibility'
+    semantic=_semantic_parts(parts,kind)
+    windows=[next((p['start'],p['end']) for p in semantic if p['start']<=a<p['end']) for a,b in windows]
+    return kind,windows
+
+
+def _semantic_parts(parts,kind):
+    """Only facts necessary for the selected cause, with incidental splits removed."""
+    result=[]
+    width={'dates':1,'eligibility':2,'reference':3}[kind]
+    for part in parts:
+        owners=tuple(sorted({owner[:width] for owner in part['owners']}))
+        if result and result[-1]['end']==part['start'] and result[-1]['owners']==owners:result[-1]['end']=part['end']
+        else:result.append(dict(start=part['start'],end=part['end'],owners=owners))
+    return result
 
 
 def _cause_history(context,windows,detection):
@@ -189,10 +212,11 @@ def _calendar_loss(raw,frames,start,end):
     detection,bucket,reason=selected
     context=raw['context'];mode=context['calendar']['mode']
     state=calendar.snapshot(context,detection)
-    windows=_selected_cause(frame,state,context['coverage'],bucket,min(end,bucket+c.STEP),reason,rows.get(bucket))
-    if windows is None or mode=='reconstructedZeroLatency':return dict(bucket=bucket,reason=reason,knownAt=None)
+    cause=_selected_cause(frame,state,context['coverage'],bucket,min(end,bucket+c.STEP),reason,rows.get(bucket))
+    if cause is None or mode=='reconstructedZeroLatency':return dict(bucket=bucket,reason=reason,knownAt=None)
+    kind,windows=cause
     def signature(snapshot):
-        return tuple(tuple((p['start'],p['end'],p['owners']) for p in _source_parts(snapshot,[],a,b)) for a,b in windows)
+        return tuple(tuple((p['start'],p['end'],p['owners']) for p in _semantic_parts(_source_parts(snapshot,[],a,b),kind)) for a,b in windows)
     selected_fact=signature(state);withdrawn=set()
     for _,_,withdrawn in _cause_history(context,windows,detection):pass
     witnesses={}

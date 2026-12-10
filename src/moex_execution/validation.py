@@ -5,7 +5,7 @@ not an executor replay, establish admission, earliest exits and financial facts.
 """
 from fractions import Fraction
 from .contracts import STEP, DAY, RESULT, PHASES, FINANCIAL, PreparedAccount, require, closed, bounded_json, digest, result_document
-from .schedule import normalized,append_coverage,scheduled_eligible,encounters
+from .schedule import normalized,append_coverage,scheduled_eligible,scheduled_runs,encounters
 
 
 def _rule(doc, time):
@@ -33,7 +33,7 @@ def _support(frame, time, row):
 
 
 def _closures(frame):
-    spans=[];runs=normalized(frame['segments']) if frame else []
+    spans=[];runs=scheduled_runs(frame['segments']) if frame else []
     for s in runs:
         if s['state']=='closed':
             if spans and spans[-1][1]==s['start']:spans[-1][1]=s['end']
@@ -44,9 +44,9 @@ def _closures(frame):
             opening=None;cursor=a
             for segment in reversed(runs):
                 if segment['start']>=a:continue
-                if segment['end']<cursor or segment['state'] not in ('covered','closed'):break
+                if segment['end']<cursor or not (segment['state']=='closed' or scheduled_eligible(segment)):break
                 candidate=(min(cursor,segment['end'])//STEP-1)*STEP
-                if segment['eligible'] and candidate>=segment['start'] and _support(frame,candidate,None)=='covered':
+                if scheduled_eligible(segment) and candidate>=segment['start']:
                     opening=candidate;break
                 cursor=segment['start']
             witness=next((s for s in runs if s['start']==b and scheduled_eligible(s)),None)

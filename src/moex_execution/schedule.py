@@ -25,6 +25,18 @@ def normalized(segments):
     return result
 
 
+def scheduled_runs(segments):
+    """Coalesce compatible eligible geometry without changing support evidence."""
+    result=[]
+    for source in segments:
+        span=dict(source);prior=result[-1] if result else None
+        if (prior is not None and prior['end']==span['start'] and scheduled_eligible(prior)
+                and scheduled_eligible(span) and all(prior[k]==span[k] for k in ('tradingDate','blockStart'))):
+            prior['end']=span['end']
+        else:result.append(span)
+    return result
+
+
 def append_coverage(facts,fact):
     """Equivalent elapsed facts do not expose incidental traversal boundaries."""
     if facts and facts[-1]['end']==fact['start'] and all(facts[-1][k]==v for k,v in fact.items() if k not in ('start','end')):

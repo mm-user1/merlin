@@ -1,7 +1,7 @@
 """One chronological, exact-integer account sweep. No broker cash settlement."""
 from fractions import Fraction
 from .contracts import STEP,DAY,RESULT,FINANCIAL,PreparedAccount,require,bounded_json,digest
-from .schedule import normalized,append_coverage,scheduled_eligible,encounters
+from .schedule import normalized,append_coverage,scheduled_eligible,scheduled_runs,encounters
 
 
 def frame_at(doc,time):
@@ -32,7 +32,7 @@ def bucket_kind(frame,time,row=None):
 def breaks(frame):
     """Only explicitly continuous closed spans establish the elapsed threshold."""
     if not frame:return []
-    groups=[];runs=normalized(frame['segments'])
+    groups=[];runs=scheduled_runs(frame['segments'])
     for s in runs:
         if s['state']=='closed':
             if groups and groups[-1][1]==s['start']:groups[-1][1]=s['end']
@@ -43,10 +43,10 @@ def breaks(frame):
         cursor=a;flatten=None
         for s in reversed(runs):
             if s['start']>=a:continue
-            if s['end']<cursor or s['state'] not in ('covered','closed'):break
-            if s['eligible']:
+            if s['end']<cursor or not (s['state']=='closed' or scheduled_eligible(s)):break
+            if scheduled_eligible(s):
                 candidate=(min(cursor,s['end'])//STEP-1)*STEP
-                if candidate>=s['start'] and bucket_kind(frame,candidate)=='covered':
+                if candidate>=s['start']:
                     flatten=candidate;break
             cursor=s['start']
         reopen=b if any(s['start']==b and scheduled_eligible(s) for s in runs) else None
