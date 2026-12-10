@@ -8,8 +8,7 @@ from tools.pattern_lab.configuration_study.codec import encode,decode
 from tools.pattern_lab.moex_accounts import AccountJob,run_jobs
 
 
-def reseal(result):
-    result['resultId']=digest({k:v for k,v in result.items() if k!='resultId'});return result
+from ._moex_account_helpers import reseal
 
 
 @pytest.mark.parametrize('kind',['fill','quantity','fee','price','clock','duplicate','terminalSource','identity','disposition','states','wholeTrade','prematureExit'])

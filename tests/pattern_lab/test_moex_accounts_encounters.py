@@ -6,7 +6,7 @@ fresh synthetic data or literal public contracts; no ignored evidence is importe
 from copy import deepcopy
 import pytest
 from ._moex_account_helpers import T, STEP, H, decision, market, phase, prepared, revisions
-from .test_moex_accounts_validation import reseal
+from ._moex_account_helpers import reseal
 from tools.pattern_lab.moex_accounts import AccountJob, run_jobs
 from tools.pattern_lab.configuration_study.codec import encode, decode
 from moex_execution import AccountError, execute, validate
@@ -20,11 +20,7 @@ def accepts(account,result):
     try:return validate(account,result)
     except AccountError as error:return str(error)
 
-def routes(account,result):
-    for workers in (1,2):assert run_jobs([AccountJob(account)],workers=workers)==[result]
-    packed,metadata=encode(result)
-    assert decode(packed,metadata)==result and validate(account,result)
-
+from ._moex_account_helpers import routes
 
 
 def phase_account(tmp_path):

@@ -36,7 +36,16 @@ resealed counterexamples and representative direct/spawn/codec equality.
 `test_moex_accounts_geometry.py` separates scheduled whole openings from price
 support, checks guarded and complete-geometry alternative ledgers, retained
 future extent/identity and maximal semantic publication windows. Date-first
-conflicts preserve necessary same-date block comparisons.
+conflicts preserve necessary same-date block comparisons. Guarded pairs cover
+connected versus disconnected future relevance (including a translated boundary),
+inherited embargo and cutoff notice, date conflicts masked by closure, partial
+withdrawal/restoration episodes, exact adjoining edges and fixed extent enlargement.
+The 99,972 RUB lawful ledger and coherent 100,112 RUB alternative are checked at
+the mandatory-opening obligation, not just identity. Shared account assertions
+live in `_moex_account_helpers.py`; maintained account tests do not import other
+test modules. Static missing prices remain undated when calendar eligibility
+changes expose them. All expectations use literal clocks/money or same-source
+invariance relations; fresh source IDs need not match historical artifacts.
 
 The v3 `test_moex_accounts_revisions.py` and
 `test_moex_accounts_schedule_evidence.py` preserve the independent reviewer

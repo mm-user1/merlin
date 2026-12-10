@@ -6,8 +6,8 @@ No ignored evidence is imported by these maintained tests.
 from copy import deepcopy
 import pytest
 from ._moex_account_helpers import T, STEP, H, decision, market, phase, prepared, revisions
-from .test_moex_accounts_validation import reseal
-from .test_moex_accounts_encounters import routes
+from ._moex_account_helpers import reseal
+from ._moex_account_helpers import routes
 from tools.pattern_lab.moex_accounts import AccountJob, run_jobs
 from tools.pattern_lab.configuration_study.codec import encode, decode
 from moex_execution import execute, validate, AccountError

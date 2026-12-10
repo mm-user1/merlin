@@ -47,3 +47,25 @@ def post_fee_account(tmp_path):
     p['rules'].append({**p['rules'][0],'effectiveAt':T+2*STEP,'fee':'30'})
     return prepared(tmp_path,item=market([(100,101,99,100)]*2+[(1,2,1,1)]*3),scenario=p,
         decisions=[decision(bandLow='100',bandHigh='100',stop='50',target='200')])
+
+
+def reseal(result):
+    from moex_execution.contracts import digest
+    result['resultId']=digest({k:v for k,v in result.items() if k!='resultId'})
+    return result
+
+
+def routes(account,result):
+    from tools.pattern_lab.moex_accounts import AccountJob, run_jobs
+    from tools.pattern_lab.configuration_study.codec import encode, decode
+    from moex_execution import validate
+    for workers in (1,2):assert run_jobs([AccountJob(account)],workers=workers)==[result]
+    packed,metadata=encode(result)
+    assert decode(packed,metadata)==result and validate(account,result)
+
+
+def checked(account):
+    from moex_execution import execute, validate
+    result=execute(account)
+    assert validate(account,result)
+    return result

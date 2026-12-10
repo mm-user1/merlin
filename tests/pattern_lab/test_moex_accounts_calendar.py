@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 import pytest
 from ._moex_account_helpers import T,H,STEP,market,policy,decision,prepared,phase,revisions,published
-from .test_moex_accounts_execution import checked
+from ._moex_account_helpers import checked
 from tools.pattern_lab.moex_accounts import prepare
 from moex_execution import execute
 from moex_execution.contracts import prepare_document

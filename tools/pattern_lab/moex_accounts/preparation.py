@@ -34,28 +34,32 @@ def _frames(raw,start,end,warmup):
                 upper=end
                 if full[hi]['state']=='closed':upper=max(end,full[hi]['end'])
                 if full[hi]['eligible']:upper=min(full[hi]['end'],end+c.STEP)
-                # Inspect schedule geometry, but retain only relevant closures
-                # and their immediate positive reopening witnesses. A trailing
-                # short-pause chain must not introduce an economic dependency.
+                # Carry a proved whole opening through continuous known schedule.
+                # Inspection of future geometry alone does not retain it.
                 geometry=scheduled_runs(full)
-                pos=next(i for i,s in enumerate(geometry) if s['start']<=full[hi]['start']<s['end'])
+                opening=None;previous=None;pos=0
                 while pos<len(geometry):
                     current=geometry[pos]
+                    if previous!=current['start']:opening=None
                     if scheduled_eligible(current):
-                        opening=((max(end,current['start'])+c.STEP-1)//c.STEP)*c.STEP
-                        if opening+c.STEP<=current['end']:break
+                        candidate=current['end']//c.STEP*c.STEP-c.STEP
+                        if candidate>=current['start']:opening=candidate
                     elif current['state']=='closed':
-                        beginning=pos
-                        while beginning>0 and geometry[beginning-1]['state']=='closed' and geometry[beginning-1]['end']==geometry[beginning]['start']:beginning-=1
+                        beginning=current['start']
                         while pos+1<len(geometry) and geometry[pos+1]['state']=='closed' and geometry[pos]['end']==geometry[pos+1]['start']:pos+=1
                         edge=geometry[pos]['end']
-                        if geometry[beginning]['start']<end or edge-geometry[beginning]['start']>=c.DAY:
-                            upper=max(upper,edge)
-                            if pos+1<len(geometry) and geometry[pos+1]['start']==edge and scheduled_eligible(geometry[pos+1]):upper=max(upper,edge+1)
-                    else:break
-                    if pos+1==len(geometry) or geometry[pos]['end']!=geometry[pos+1]['start']:break
-                    pos+=1
-                segments=[{**s,'start':max(lower,s['start']),'end':min(upper,s['end'])} for s in full[lo:] if s['start']<upper and lower<s['end']]
+                        reopens=pos+1<len(geometry) and geometry[pos+1]['start']==edge and scheduled_eligible(geometry[pos+1])
+                        # Base closures remain evidence. Extra long closures need
+                        # an in-period opening or an embargo inherited at start.
+                        base=beginning<end and lower<edge
+                        relevant=(edge-beginning>=c.DAY and opening is not None and opening<end
+                                  and (opening>=start or not reopens or edge>start))
+                        if base or relevant:
+                            upper=max(upper,edge+int(reopens))
+                            if relevant:lower=min(lower,opening)
+                    else:opening=None
+                    previous=geometry[pos]['end'];pos+=1
+                segments=[{**s,'start':max(lower,s['start']),'end':min(upper,s['end'])} for s in full if s['start']<upper and lower<s['end']]
             else:segments=[]
         evidence=calendar.segments(state,context['coverage'],warmup,end)
         statuses=calendar.classify(rows,state,evidence)
@@ -130,7 +134,7 @@ def _selected_cause(frame,state,coverage,bucket,end,reason,row):
         bad=next((p for p in parts if p['owners']!=expected),parts[0])
         if bad['coverage']!='covered' and bad['owners']==expected:return None
         windows=[(bad['start'],bad['end'])]
-        if row and tuple(o[0] for o in bad['owners'])!=(row['tradingDate'],):kind='eligibility'
+        if row and tuple(o[0] for o in bad['owners'])!=(row['tradingDate'],):kind='dates'
     semantic=_semantic_parts(parts,kind)
     windows=[next((p['start'],p['end']) for p in semantic if p['start']<=a<p['end']) for a,b in windows]
     return kind,windows
@@ -147,39 +151,68 @@ def _semantic_parts(parts,kind):
     return result
 
 
-def _cause_history(context,windows,detection):
-    """Grouped publications with only local, continuously withdrawn memberships."""
+def _membership(revision,a,b):
+    """Union of local membership, irrespective of eligible/closed status."""
+    result=[]
+    for p in revision['components'] if revision else []:
+        left,right=max(a,p['start']),min(b,p['end'])
+        if left>=right:continue
+        if result and result[-1][1]==left:result[-1]=(result[-1][0],right)
+        else:result.append((left,right))
+    return result
+
+
+def _subtract(intervals,removed):
+    """Interval difference, retaining boundaries between distinct episodes."""
+    result=[]
+    for a,b in intervals:
+        for left,right in removed:
+            if right<=a:continue
+            if left>=b:break
+            if a<left:result.append((a,left))
+            a=max(a,right)
+            if a>=b:break
+        if a<b:result.append((a,b))
+    return result
+
+
+def _cause_history(context,start,end,detection):
+    """Grouped local membership differences; restoration clears only its pieces."""
     clocks=sorted({r['knownAt'] for d in context['calendar']['dates'] for r in d['revisions']
                    if r['knownAt'] is not None and r['knownAt']<=detection})
-    prior={};withdrawn=set()
+    prior={};withdrawn=[]
     for clock in clocks:
         state=calendar.snapshot(context,clock)
-        for index,(a,b) in enumerate(windows):
-            for day,revision in state.items():
-                present=any(p['start']<b and a<p['end'] for p in revision['components'])
-                key=(index,day)
-                if present:withdrawn.discard(key)
-                elif prior.get(key,False):withdrawn.add(key)
-                prior[key]=present
+        current={day:_membership(revision,start,end) for day,revision in state.items()}
+        withdrawn=[(day,episode,a,b) for day,episode,x,y in withdrawn
+                   for a,b in _subtract([(x,y)],current.get(day,[]))]
+        for day,membership in prior.items():
+            withdrawn.extend((day,clock,a,b) for a,b in _subtract(membership,current.get(day,[])))
+        prior=current
         yield clock,state,withdrawn
 
 
-def _missing_witnesses(state,withdrawn,index,a,b):
-    """Local withdrawal first per date, otherwise a qualifying fixed edge.
+def _missing_domains(state,withdrawn,a,b,window=None):
+    """Witness identities and qualifying domains inside the bounded empty hole.
 
-    A fragment edge must adjoin this window. A declared extent may establish a
-    more distant omission. Neither arbitrary text nor remote publication dates
-    establish locality. Sorting selects structural facts, never publication age.
+    Exact adjacency is relative to the whole hole, before incidental coverage or
+    scope subdivisions. Withdrawal domains belong to their actual notice group.
     """
-    witnesses={(day,0,a,b) for i,day in withdrawn if i==index}
+    candidates=[]
+    for day,episode,left,right in withdrawn:
+        x,y=max(a,left),min(b,right)
+        if x<y:candidates.append(((day,0,episode),x,y))
+    x0,y0=window or (a,b)
     for day,revision in state.items():
-        if any(p['start']<b and a<p['end'] for p in revision['components']):continue
-        scope=revision['dateScope'];covers=scope is not None and scope['start']<=a and b<=scope['end']
-        left=max((p['end'] for p in revision['components'] if p['end']<=a),default=None)
-        right=min((p['start'] for p in revision['components'] if p['start']>=b),default=None)
-        if left is not None and (covers or left==a):witnesses.add((day,1,0,left))
-        if right is not None and (covers or right==b):witnesses.add((day,1,1,right))
-    return witnesses
+        if _membership(revision,x0,y0):continue
+        left=max((p['end'] for p in revision['components'] if p['end']<=x0),default=None)
+        right=min((p['start'] for p in revision['components'] if p['start']>=y0),default=None)
+        scope=revision['dateScope']
+        for side,edge,boundary in ((0,left,a),(1,right,b)):
+            if edge is None:continue
+            x,y=(a,b) if edge==boundary else (max(a,scope['start']),min(b,scope['end'])) if scope else (a,a)
+            if x<y:candidates.append(((day,1,side,edge),x,y))
+    return candidates
 
 
 def _calendar_loss(raw,frames,start,end):
@@ -217,17 +250,25 @@ def _calendar_loss(raw,frames,start,end):
     kind,windows=cause
     def signature(snapshot):
         return tuple(tuple((p['start'],p['end'],p['owners']) for p in _semantic_parts(_source_parts(snapshot,[],a,b),kind)) for a,b in windows)
-    selected_fact=signature(state);withdrawn=set()
-    for _,_,withdrawn in _cause_history(context,windows,detection):pass
+    history_end=min(end,bucket+c.STEP)
+    withdrawn=[]
+    for _,_,withdrawn in _cause_history(context,bucket,history_end,detection):pass
     witnesses={}
     for index,(a,b) in enumerate(windows):
-        if all(not part[2] for part in selected_fact[index]):
-            candidates=_missing_witnesses(state,withdrawn,index,a,b)
+        if all(not p['owners'] for p in _source_parts(state,[],a,b)):
+            # Semantic coalescing has bounded the connected empty-owner hole.
+            candidates=[entry for entry in _missing_domains(state,withdrawn,a,b) if entry[1]<=a<entry[2]]
             if not candidates:return dict(bucket=bucket,reason=reason,knownAt=None)
-            witnesses[index]=min(candidates)
+            witness,left,right=min(candidates,key=lambda entry:entry[0])
+            witnesses[index]=(witness,a,b)
+            windows[index]=(left,right)
+    selected_fact=signature(state)
     present=False;known=None
-    for clock,snapshot,withdrawn in _cause_history(context,windows,detection):
-        matches=signature(snapshot)==selected_fact and all(witness in _missing_witnesses(snapshot,withdrawn,index,*windows[index]) for index,witness in witnesses.items())
+    for clock,snapshot,withdrawn in _cause_history(context,bucket,history_end,detection):
+        matches=signature(snapshot)==selected_fact and all(
+            any(key==witness and left<=windows[index][0] and windows[index][1]<=right
+                for key,left,right in _missing_domains(snapshot,withdrawn,a,b,windows[index]))
+            for index,(witness,a,b) in witnesses.items())
         if matches and not present:known=clock
         if not matches:known=None
         present=matches

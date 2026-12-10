@@ -3,8 +3,8 @@ from copy import deepcopy
 import json
 import pytest
 from ._moex_account_helpers import T,H,STEP,market,policy,decision,prepared,phase,revisions,published,post_fee_account
-from .test_moex_accounts_execution import checked
-from .test_moex_accounts_validation import reseal
+from ._moex_account_helpers import checked
+from ._moex_account_helpers import reseal
 from moex_execution import execute,validate,AccountError,PreparedAccount
 from moex_execution.contracts import prepare_document,bounded_json,digest,MAX_BYTES
 from tools.pattern_lab.moex_accounts import prepare,AccountJob,run_jobs

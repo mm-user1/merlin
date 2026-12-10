@@ -1,9 +1,9 @@
 """Schedule geometry and minimal semantic publication facts, through real preparation."""
 from copy import deepcopy
 import pytest
-from ._moex_account_helpers import T, STEP, market, phase, prepared, revisions
-from .test_moex_accounts_validation import reseal
-from .test_moex_accounts_encounters import routes
+from ._moex_account_helpers import T, STEP, decision, market, phase, prepared, revisions
+from ._moex_account_helpers import reseal
+from ._moex_account_helpers import routes
 from moex_execution import execute, validate, AccountError
 from moex_execution.contracts import prepare_document
 PRICE=(101,102,100,101)
@@ -52,10 +52,15 @@ def test_same_input_rejects_coherent_terminal_alternative(tmp_path,constructed,c
     assert validate(acc,lawful) and lawful['diagnostic']['equity']==9997200
     # A complete, independently coherent terminal ledger on a schedule without
     # the long closure supplies all fills/trades/samples/money, not a seal error.
-    alternative=execute(short_pause(tmp_path/'terminal',bridge='gap'))
+    assert lawful['diagnostic']['fees']==2800
+    assert [(f['time'],f['price'],f['quantity']) for f in lawful['fills']]==[(t(5),2020,7),(t(20),2020,7)]
+    gap=short_pause(tmp_path/'terminal',bridge='gap')
+    alternative=execute(gap)
+    assert validate(gap,alternative)
+    assert (alternative['fills'][1]['time'],alternative['fills'][1]['price'])==(t(25),2060)
     assert alternative['diagnostic']['equity']==10011200
     alternative['inputId']=acc.document()['inputId'];reseal(alternative)
-    with pytest.raises(AccountError):validate(acc,alternative)
+    with pytest.raises(AccountError,match='first mandatory opening exit/reasons'):validate(acc,alternative)
 
 
 def test_irrelevant_short_tail_does_not_change_scoped_identity(tmp_path):
@@ -213,3 +218,220 @@ def test_reference_identity(tmp_path, kind):
         fact = account.document()['calendarSupportLoss']
         assert fact['knownAt'] == t(12 if kind == 'row-block' and remote else 7)
         assert result['unavailable'][0]['knownAt'] == fact['knownAt']
+
+
+@pytest.mark.parametrize("connected", [True, False])
+def test_future_extent_requires_connected_account_opening(tmp_path, connected):
+    documents = []
+    results = []
+    for revised in (False, True):
+        def spans(edge):
+            left = [phase(T, t(25))] if connected else [
+                phase(T, t(10)), phase(t(10), t(15), False)]
+            return [*left, phase(t(25 if connected else 16), t(35), False),
+                    phase(t(35), t(36)), phase(t(36), t(edge), False),
+                    phase(t(edge), t(1600))]
+
+        notices = [(T, connected, spans(1476))]
+        if revised:
+            notices.append((t(12), connected, spans(1481)))
+        item = market([PRICE] * 2, stamp=[T, t(5)], spans=spans(1476),
+                      scope=(T, t(1600)), complete=connected)
+        account = prepared(tmp_path / str(revised), item=revisions(item, notices), end=t(25))
+        doc = account.document()
+        result = execute(account)
+        assert validate(account, result)
+        documents.append(doc)
+        results.append(result)
+    if connected:
+        assert documents[0]["inputId"] != documents[1]["inputId"]
+        assert results[1]["policyFailures"][0]["flatten"] == t(20)
+    else:
+        assert results[0]["diagnostic"] == results[1]["diagnostic"]
+        assert results[0]['diagnostic']['equity']==9998600
+        assert all(r['unavailable'] and not r['completed'] and r['performance'] is None and not r['policyFailures'] for r in results)
+        assert (documents[0]["inputId"], documents[0]["frames"], results[0]["coverage"]) == (
+            documents[1]["inputId"], documents[1]["frames"], results[1]["coverage"])
+
+
+@pytest.mark.parametrize("temporarily_closed", [False, True])
+def test_row_wrong_date_with_constant_owner(tmp_path, temporarily_closed):
+    source = revisions(market([PRICE]*2, stamp=[T, t(20)]),
+                       [(T, True, [phase()]), (t(7), False, [phase(T, t(10))])])
+    wrong = [phase(t(10), t(240))]
+    changes = [(t(7), False, wrong)]
+    if temporarily_closed:
+        changes += [(t(10), False, [phase(t(10), t(240), False)]),
+                    (t(12), False, wrong)]
+    add_date(source, changes)
+    account = prepared(tmp_path, item=source, start=t(20), end=t(25), decisions=[])
+    fact = account.document()["calendarSupportLoss"]
+    result = execute(account)
+    assert validate(account, result)
+    assert fact["reason"] == "calendar_reference_unavailable"
+    assert fact["knownAt"] == result["unavailable"][0]["knownAt"] == t(7)
+
+
+@pytest.mark.parametrize("scope_end", [25, 22])
+def test_first_local_missing_witness_with_meeting_scopes(tmp_path, scope_end):
+    item = revisions(market([PRICE], stamp=[T], spans=[phase(T, t(15))],
+                            scope=(T, t(scope_end)), complete=False),
+                     [(T, False, [phase(T, t(15))])])
+    add_date(item, [(t(12), False, [phase(t(30), t(40))])])
+    second = item["context"]["calendar"]["dates"][1]["revisions"][0]
+    second["dateScope"] = dict(start=t(22), end=t(40), sourceRefs=["second extent"])
+    account = prepared(tmp_path, item=item, decisions=[], start=t(20), end=t(25))
+    result = execute(account)
+    assert validate(account, result)
+    fact = account.document()["calendarSupportLoss"]
+    assert fact["knownAt"] == result["unavailable"][0]["knownAt"] == T
+
+
+
+
+@pytest.mark.parametrize('connected',[False,True])
+def test_future_relevance_translated_boundary(tmp_path,connected):
+    docs=[];results=[]
+    for revised in (False,True):
+        def spans(edge):
+            left=[phase(T,t(35))] if connected else [phase(T,t(20)),phase(t(20),t(25),False)]
+            return [*left,phase(t(35 if connected else 26),t(45),False),phase(t(45),t(46)),
+                    phase(t(46),t(edge),False),phase(t(edge),t(1610))]
+        changes=[(T,connected,spans(1486))]+([(t(22),connected,spans(1491))] if revised else [])
+        item=revisions(market([PRICE],stamp=[T],spans=spans(1486),scope=(T,t(1610)),complete=connected),changes)
+        account=prepared(tmp_path/str(revised),item=item,start=t(15),end=t(35),decisions=[])
+        result=execute(account);assert validate(account,result)
+        docs.append(account.document());results.append(result)
+    assert (docs[0]['inputId']!=docs[1]['inputId'])==connected
+    assert (docs[0]['frames']!=docs[1]['frames'])==connected
+    if not connected:assert results[0]==results[1] and results[0]['unavailable']
+
+
+@pytest.mark.parametrize('variant',['short','inherited','disconnected','at-end'])
+def test_inherited_embargo_requires_proved_opening(tmp_path,variant):
+    def spans(length):
+        return [phase(T,t(15)),phase(t(16 if variant=='disconnected' else 15),t(35),False),
+                phase(t(35),t(36)),phase(t(36),t(36+length),False),phase(t(36+length),t(1600))]
+    length=1439 if variant in ('short','at-end') else 1440
+    changes=[(T,variant!='disconnected',spans(length))]
+    if variant=='at-end':changes.append((t(25),True,spans(1440)))
+    item=revisions(market([PRICE],stamp=[T],spans=spans(length),scope=(T,t(1600)),complete=variant!='disconnected'),changes)
+    account=prepared(tmp_path,item=item,start=t(20),end=t(25),decisions=[decision(emittedAt=t(20))])
+    result=execute(account);assert validate(account,result)
+    history=[(e['time'],e['disposition']['reason']) for e in result['decisionHistory']]
+    expected=[(t(20),'longBreakEmbargo')] if variant=='inherited' else [(t(20),'pending'),(t(25),'periodEnd')]
+    assert history==expected
+    assert not result['fills'] and result['diagnostic']['equity']==10000000
+    assert not result['unavailable'] and not result['policyFailures']
+    if variant=='inherited':routes(account,result)
+
+
+def assert_loss(tmp_path,item,expected,reason='unsupported'):
+    account=prepared(tmp_path,item=item,start=t(20),end=t(25),decisions=[])
+    result=execute(account);assert validate(account,result)
+    assert account.document()['calendarSupportLoss']==dict(bucket=t(20),reason=reason,knownAt=expected)
+    assert result['unavailable'][0]['knownAt']==expected
+    return account,result
+
+
+@pytest.mark.parametrize('change',['restore','replace'])
+def test_wrong_date_restoration_or_replacement_renews(tmp_path,change):
+    initial=[phase()];local=[phase(T,t(10))];wrong=[phase(t(10),t(240))]
+    changes=[(T,True,initial),(t(7),False,local)]
+    if change=='restore':changes.extend([(t(9),True,initial),(t(12),False,local)])
+    item=revisions(market([PRICE]*2,stamp=[T,t(20)]),changes)
+    notices=[(t(7),False,wrong)]
+    if change=='restore':notices.extend([(t(9),False,[phase(t(250),t(260))]),(t(12),False,wrong)])
+    else:notices.append((t(12),False,[phase(t(250),t(260))]))
+    add_date(item,notices)
+    for rev in item['context']['calendar']['dates'][-1]['revisions']:rev['dateScope']=None
+    if change=='replace':
+        add_date(item,[(t(12),False,wrong)])
+        item['context']['calendar']['dates'][-1]['tradingDate']='2020-01-03'
+    assert_loss(tmp_path,item,t(12),'calendar_reference_unavailable')
+
+
+def test_mixed_date_pair_requires_eligibility(tmp_path):
+    item=revisions(market([PRICE],stamp=[T]),[(T,True,[phase()]),(t(7),False,[phase(T,t(22))])])
+    right=[phase(t(22),t(240))]
+    add_date(item,[(t(7),False,right),(t(10),False,[phase(t(22),t(240),False)]),(t(12),False,right)])
+    assert_loss(tmp_path,item,t(12),'mixed')
+
+
+def test_exposing_static_unresolved_prices_does_not_publish_them(tmp_path):
+    closed=[phase(T,t(20)),phase(t(20),t(25),False),phase(t(25),t(240))]
+    item=revisions(market([PRICE],stamp=[T]),[(T,True,closed),(t(12),True,[phase()])])
+    item['context']['coverage']=[dict(start=T,end=t(20),state='covered',reason='ok'),
+        dict(start=t(20),end=t(25),state='unknown',reason='missing'),dict(start=t(25),end=t(240),state='covered',reason='ok')]
+    assert_loss(tmp_path,item,None)
+
+
+@pytest.mark.parametrize('removed,expected',[(20,8),(22,None)])
+def test_partial_withdrawal_only_dates_actual_membership(tmp_path,removed,expected):
+    remote=[phase(T,t(10)),phase(t(30),t(40))]
+    initial=[remote[0],phase(t(removed),t(22 if removed==20 else 25)),remote[1]]
+    item=revisions(market([PRICE],stamp=[T],spans=initial,scope=None,complete=False),
+        [(T,False,initial),(t(8),False,remote)])
+    assert_loss(tmp_path,item,None if expected is None else t(expected))
+
+
+@pytest.mark.parametrize('kind,expected',[('selected',12),('elsewhere',8),('sequential',8),('atomic',12)])
+def test_withdrawal_episodes_and_local_restoration(tmp_path,kind,expected):
+    remote=[phase(T,t(10)),phase(t(30),t(40))]
+    def parts(*regions):return [remote[0],*[phase(t(a),t(b)) for a,b in regions],remote[1]]
+    if kind=='selected':
+        changes=[(T,False,parts((20,22))),(t(8),False,remote),(t(9),False,parts((20,22))),(t(12),False,remote)]
+    elif kind=='elsewhere':
+        changes=[(T,False,parts((20,25))),(t(8),False,remote),(t(9),False,parts((22,25))),(t(12),False,remote)]
+    elif kind=='sequential':changes=[(T,False,parts((20,25))),(t(8),False,parts((22,25))),(t(12),False,remote)]
+    else:changes=[(T,False,parts((20,22),(22,25))),(t(12),False,remote)]
+    item=revisions(market([PRICE],stamp=[T],spans=changes[0][2],scope=None,complete=False),changes)
+    assert_loss(tmp_path,item,t(expected))
+
+
+@pytest.mark.parametrize('extra',[False,True])
+def test_exact_right_edge_survives_incidental_extent(tmp_path,extra):
+    spans=[phase(T,t(10)),phase(t(25),t(40))]
+    item=revisions(market([PRICE],stamp=[T],spans=spans,scope=None,complete=False),[(T,False,spans)])
+    if extra:
+        add_date(item,[(t(12),False,[phase(t(35),t(40))])])
+        item['context']['calendar']['dates'][-1]['revisions'][0]['dateScope']=dict(start=t(22),end=t(40),sourceRefs=['extent'])
+    assert_loss(tmp_path,item,T)
+
+
+def test_remote_right_edge_alone_does_not_date_hole(tmp_path):
+    spans=[phase(T,t(10)),phase(t(30),t(40))]
+    item=revisions(market([PRICE],stamp=[T],spans=spans,scope=None,complete=False),[(T,False,spans)])
+    assert_loss(tmp_path,item,None)
+
+
+@pytest.mark.parametrize('extended,partition',[(True,'none'),(True,'scope'),(True,'coverage'),(False,'scope')])
+def test_fixed_extent_domain_is_not_truncated_by_other_witness(tmp_path,extended,partition):
+    local=[phase(T,t(15))]
+    item=revisions(market([PRICE],stamp=[T],spans=local,scope=(T,t(22)),complete=False),
+        [(t(7),False,local)]+([(t(12),False,local)] if extended else []))
+    if extended:item['context']['calendar']['dates'][0]['revisions'][-1]['dateScope']['end']=t(25)
+    if partition=='scope':
+        add_date(item,[(t(9),False,[phase(t(30),t(40))])])
+        other=item['context']['calendar']['dates'][-1];other['tradingDate']='2019-12-31'
+        other['revisions'][0]['dateScope']=dict(start=t(22),end=t(40),sourceRefs=['other extent'])
+    if partition=='coverage':
+        item['context']['assurance']['requestEnd']=t(40)
+        item['context']['coverage']=[dict(start=T,end=t(22),state='covered',reason='ok'),dict(start=t(22),end=t(40),state='unknown',reason='unresolved')]
+    assert_loss(tmp_path,item,t(12 if extended else 7),'unsupported' if partition=='scope' else 'unknown')
+
+
+def test_inherited_geometry_can_precede_requested_warmup(tmp_path):
+    from ._moex_helpers import published
+    from tools.pattern_lab.moex_accounts import prepare
+    from ._moex_account_helpers import policy
+    spans=[phase(T,t(15)),phase(t(15),t(35),False),phase(t(35),t(36)),
+           phase(t(36),t(1476),False),phase(t(1476),t(1600))]
+    item=revisions(market([PRICE],stamp=[T],spans=spans,scope=(T,t(1600))),[(T,True,spans)])
+    root,key=published(tmp_path/'pack',item)
+    account=prepare(root,key,start=t(20),end=t(25),warmupStart=t(20),policy=policy(),decisions=[])
+    result=execute(account);assert validate(account,result)
+    frame=account.document()['frames'][0]
+    assert frame['segments'][0]['start']==t(10)
+    assert frame['segments'][-1]['end']==t(1476)+1
+    assert not result['fills'] and not result['policyFailures'] and result['diagnostic']['equity']==10000000

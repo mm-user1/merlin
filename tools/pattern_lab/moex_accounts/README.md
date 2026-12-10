@@ -152,6 +152,25 @@ dating it through actual grouped notices. Remote notices and relabels do not
 renew it; replacing the establishing boundary does. Before local publication
 the witness is null, including when unrelated notices occur at integer zero.
 
+A wrong-date row fixes only the declared/effective date conflict: temporarily
+closing the same wrong owner does not restore the declared date or renew that
+clock. Mixed-date relational pairs still require both uniquely eligible sides;
+same-date block conflicts retain their necessary block references. Exposing
+static unresolved prices by changing calendar eligibility does not publish those
+prices, so their selected loss retains a null calendar publication.
+
+For absence, first bound the connected empty-owner hole by the encountered
+bucket/request. Determine each extent/edge/withdrawal domain before selecting the
+structurally first witness at its earliest location. An exact adjoining edge
+bounds the whole hole even across incidental scope or coverage cuts. A remote
+edge needs a covering declared extent. Freeze the chosen witness and its maximal
+contiguous domain, then compare that entire fixed window through grouped notices;
+an alternative witness farther right cannot shorten it or backdate its clock.
+Withdrawal covers only actually removed membership, irrespective of eligibility.
+Restoration clears only the restored pieces; neighboring removals from different
+notice groups remain separate episodes. A scope extension can enlarge the fixed
+window and date its establishment later. No raw history is serialized in v3.
+
 Provenance retains SHA-256 reader/generation IDs, validated card financial
 references, timeframe, 1–128 coverage source references and excluded restrictions.
 Restrictions are validated with 1–64 source references before partitioning:
@@ -250,7 +269,12 @@ encounter; uncertainty beyond cutoff does not invalidate a fulfilled flatten.
 A later whole compatible opening beyond cutoff excludes the subsequent break
 from economic projection, even if descriptive labels split that eligible run.
 Projection continues across evidenced short eligible interruptions without a
-whole opening, retaining every long closure whose required flatten is in period.
+whole opening, retaining a long closure only when its proved last whole opening is in period
+or its embargo from an earlier opening still overlaps the account.
+The ordered geometry walk clears opening proof at real gaps or ambiguity;
+short or unaligned eligible fragments preserve it, and any later whole scheduled
+opening supersedes it even without prices. Preserve enough predecessor geometry
+for an inherited embargo, including an opening before requested warmup if needed.
 Inspection does not imply retention: beyond required base/boundary evidence,
 retain only a relevant full closure and its immediate one-millisecond positive
 reopening witness. A trailing short-pause chain that adds no relevant obligation

@@ -8,8 +8,7 @@ from moex_execution import execute,validate,AccountError
 from moex_execution.contracts import prepare_document,scaled
 
 
-def checked(account):
-    result=execute(account);assert validate(account,result);return result
+from ._moex_account_helpers import checked
 
 
 @pytest.mark.parametrize('direction',[1,-1])
