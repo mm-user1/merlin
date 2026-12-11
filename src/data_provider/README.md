@@ -217,6 +217,11 @@ qualify as numeric fields. Record integer columns validate original integral kin
 and bounds, then construct int64 directly, including mixed signed/unsigned batches;
 incoming float columns do not regain integer provenance. Invalid scalar kinds or
 unrepresentable prices raise provider domain errors before numeric coercion.
+Admitted observation extension columns also validate their original scalars before
+conversion: a numeric sparse storage dtype does not make a Boolean or temporal
+fill numeric. Null-free numeric sparse/nullable columns remain supported; missing
+scalars refuse as provider errors. Object observation columns and float integer
+columns retain their existing restrictions.
 
 Five-minute and derived signal bars remain observational and keep their original
 columns and release semantics. Only MOEX v4 account preparation projects positive
@@ -361,6 +366,9 @@ creating a missing lock, and check again under the guard. Stable refused roots k
 their bytes and directory membership. Marker contents confer no recovery authority.
 Supported idle reads may create the lock; historical market headers still refuse
 before that step. This is not a hostile-filesystem race guarantee.
+The early barrier check applies only to existing directories. Missing roots and
+regular files retain `missing_data_root`; missing parents retain
+`missing_parent_directory`, diagnosed by the shared guard without mutation.
 
 ## Explicit MOEX ISS collection and recovery
 

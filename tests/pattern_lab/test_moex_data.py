@@ -531,3 +531,167 @@ def test_incomplete_without_manifest_preserves_pending_error(tmp_path, existing)
     before = membership(root)
     with pytest.raises(PendingError): data.inspect_pack(root)
     assert membership(root) == before
+
+
+# Original-scalar and read-entry controls promoted from the T03-9 review.
+@pytest.mark.parametrize("kind", ["present", "missing"])
+def test_nullable_integer_observation(tmp_path, kind):
+    item = source(count=1)
+    item["rows"]["volumeContracts"] = pd.Series(
+        [1 if kind == "present" else pd.NA], dtype="Int64")
+    if kind == "missing":
+        with pytest.raises(DataError):
+            published(tmp_path / "pack", item)
+        return
+    root, ident = published(tmp_path / "pack", item)
+    with data.read_session(root) as session:
+        value = session.execution_context(ident, start=T, end=T+STEP)["rows"][0]["volumeContracts"]
+    assert value == 1 and type(value) is int
+
+
+def test_reordered_columns_and_nondefault_index(tmp_path):
+    item = source(count=2)
+    item["rows"].index = pd.Index([30, 10], name="input_row")
+    item["rows"] = item["rows"].loc[:, list(reversed(data.COLUMNS))]
+    canonical = data.canonical_rows(item["rows"])
+    assert canonical.index.equals(item["rows"].index) and canonical.index.name == "input_row"
+    assert tuple(canonical.columns) == data.COLUMNS
+    assert canonical.timestamp.tolist() == [T, T+STEP]
+    with pytest.raises(DataError, match="unordered"):
+        data.canonical_rows(item["rows"].iloc[::-1])
+    root, ident = published(tmp_path / "ordered", item)
+    with data.read_session(root) as session:
+        assert session.execution_context(ident, start=T, end=T+2*STEP)["rows"] == canonical.to_dict("records")
+
+
+def test_outgoing_saved_ledger(tmp_path):
+    item = minute_market([(0, 101, 102, 100, 101, 1), (7, 101, 121, 100, 120, 1), (10, 96, 96, 96, 96, 0)])
+    account = prepared(tmp_path, item=item, end=T+3*STEP)
+    path = tmp_path / "outgoing.json"
+    path.write_text(json.dumps(execute(account), allow_nan=False), encoding="utf-8")
+    ledger = json.loads(path.read_bytes())
+    assert validate(account, ledger)
+    final_fill = ledger["fills"][-1]
+    assert final_fill["reasons"] == ["target"] and final_fill["time"] == T+2*STEP
+    assert final_fill["markSource"] == T+STEP+2*60000
+    assert ledger["unavailable"][0]["reason"] == "zeroVolume"
+    assert ledger["unresolvedExposure"] == 0
+    assert ledger["diagnostic"]["equity"] == 10130200 and ledger["diagnostic"]["fees"] == 2800
+
+
+@pytest.mark.parametrize("fill", [True, np.timedelta64(1, "ns"), 1.0], ids=["bool","duration","float"])
+def test_sparse_observation_scalar_at_publication(tmp_path, fill):
+    item = source(count=1)
+    series = pd.Series(pd.arrays.SparseArray([fill], dtype=pd.SparseDtype("int64", fill)))
+    item["rows"]["volumeContracts"] = series
+    column = item["rows"]["volumeContracts"]
+    value = column.iloc[0]
+    assert column.array.npoints == 0 and type(value) is type(fill)
+    print("input", column.dtype, type(value).__name__, repr(value))
+    try:
+        root, ident = published(tmp_path / "sparse", item)
+    except DataError:
+        return
+    with data.read_session(root) as session:
+        value = session.execution_context(ident, start=T, end=T+STEP)["rows"][0]["volumeContracts"]
+    pytest.fail(f"{fill!r} published and read back as {value!r} ({type(value).__name__})")
+
+
+def test_temporal_open_in_existing_float_column(tmp_path):
+    item = source(count=1)
+    column = pd.arrays.SparseArray([10.0], dtype=pd.SparseDtype("float64", 10.0))
+    column.fill_value = np.timedelta64(10, "ns")
+    item["rows"]["open"] = pd.Series(column)
+    incoming = item["rows"]["open"].iloc[0]
+    assert column.npoints == 0 and type(incoming) is np.timedelta64
+    print("original observational open", repr(incoming), "dtype", item["rows"]["open"].dtype)
+    try:
+        root, ident = published(tmp_path / "duration-price", item)
+    except DataError:
+        return
+    with data.read_session(root) as session:
+        value = session.execution_context(ident, start=T, end=T+STEP)["rows"][0]["open"]
+    pytest.fail(f"{incoming!r} published and read back as {value!r} ({type(value).__name__})")
+
+
+@pytest.mark.parametrize('layout,expected', [
+    ('absent', 'missing_data_root'),
+    ('absent-parent', 'missing_parent_directory'),
+    ('regular-file', 'missing_data_root'),
+])
+def test_ordinary_root_diagnostic(tmp_path, layout, expected):
+    root = tmp_path/'pack'
+    if layout == 'absent-parent': root = root/'child'
+    if layout == 'regular-file': root.write_bytes(b'fixture')
+    before = membership(tmp_path)
+    with pytest.raises(DataError) as caught: data.inspect_pack(root)
+    assert type(caught.value) is DataError and caught.value.error_code == expected
+    assert membership(tmp_path) == before
+
+
+def test_read_session_missing_root_diagnostic(tmp_path):
+    before = membership(tmp_path)
+    with pytest.raises(DataError) as caught:
+        with data.read_session(tmp_path/'absent'): pytest.fail('missing root admitted')
+    assert type(caught.value) is DataError and caught.value.error_code == 'missing_data_root'
+    assert membership(tmp_path) == before
+
+
+@pytest.mark.parametrize('field', data.PRICES)
+def test_sparse_boolean_observation_price_refuses_before_coercion(tmp_path, field):
+    item = source(count=1)
+    for name in (*data.PRICES, *data.POSITIVE_PRICES): item['rows'][name] = 1.0
+    column = pd.arrays.SparseArray([1.0], dtype=pd.SparseDtype('float64', 1.0))
+    column.fill_value = True
+    item['rows'][field] = pd.Series(column)
+    incoming = item['rows'][field]
+    assert incoming.array.npoints == 0 and type(incoming.iloc[0]) is bool
+    assert type(next(iter(incoming))) is bool
+    with pytest.raises(DataError, match='real numeric prices'):
+        published(tmp_path/'boolean', item)
+
+
+@pytest.mark.parametrize('field', [n for n in data.INTS if n != 'volumeContracts'] + ['high', 'low', 'close'])
+def test_sparse_temporal_observation_families(tmp_path, field):
+    item = source(count=1); value = item['rows'][field].iloc[0]
+    primitive = 'int64' if field in data.INTS else 'float64'
+    column = pd.arrays.SparseArray([value], dtype=pd.SparseDtype(primitive, value))
+    column.fill_value = np.timedelta64(int(value), 'ns')
+    item['rows'][field] = pd.Series(column)
+    incoming = item['rows'][field]
+    assert incoming.array.npoints == 0 and type(incoming.iloc[0]) is np.timedelta64
+    assert type(next(iter(incoming))) is np.timedelta64
+    with pytest.raises(DataError, match='exact integers|real numeric prices'):
+        published(tmp_path/'temporal', item)
+
+
+@pytest.mark.parametrize('field,dtype', [('end', 'Int64'), ('open', 'Float64'), ('close', 'Float64')])
+def test_nullable_missing_observation_domain_error(tmp_path, field, dtype):
+    item = source(count=1); item['rows'][field] = pd.Series([pd.NA], dtype=dtype)
+    assert item['rows'][field].iloc[0] is pd.NA
+    with pytest.raises(DataError): published(tmp_path/'missing', item)
+
+
+@pytest.mark.parametrize('representation', ['sparse', 'nullable'])
+@pytest.mark.parametrize('price_kind', ['integer', 'real'])
+def test_genuine_extension_observation_roundtrip(tmp_path, representation, price_kind):
+    item = source(count=2); frame = item['rows']
+    frame['volumeContracts'] = [1, 2**53+1]
+    if price_kind == 'real':
+        for name in (*data.PRICES, *data.POSITIVE_PRICES): frame[name] = frame[name]+.25
+    expected = frame.to_dict('records')
+    for name in (*data.INTS, *data.PRICES):
+        integral = name in data.INTS or price_kind == 'integer'
+        values = [int(v) if integral else float(v) for v in frame[name]]
+        if representation == 'sparse':
+            column = pd.arrays.SparseArray(values, dtype=pd.SparseDtype('int64' if integral else 'float64', values[0]))
+            assert column.npoints == (0 if values[0] == values[1] else 1)
+            frame[name] = pd.Series(column)
+        else: frame[name] = pd.Series(values, dtype='Int64' if integral else 'Float64')
+        assert all(isinstance(v, (int, np.integer) if integral else (float, np.floating)) for v in frame[name])
+    root, ident = published(tmp_path/'numeric', item)
+    with data.read_session(root) as session:
+        rows = session.execution_context(ident, start=T, end=T+2*STEP)['rows']
+    assert rows == expected
+    assert all(type(row[n]) is int for row in rows for n in data.INTS)
+    assert all(type(row[n]) is float for row in rows for n in data.PRICES)

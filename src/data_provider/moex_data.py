@@ -73,10 +73,17 @@ def canonical_rows(rows, *, publish=False):
     for name in INTS:
         series = frame[name]
         meta.require(series.dtype.kind in "iu" or (len(series) == 0), f"{name}: exact integers required")
-        meta.require(all(0 <= int(v) <= (2**63-1 if name == "volumeContracts" else meta.MAX_STAMP) for v in series), f"{name}: integer range")
+        for value in series:
+            meta.require(_numeric(value, Integral), f"{name}: exact integers required")
+            meta.require(0 <= int(value) <= (2**63-1 if name == "volumeContracts" else meta.MAX_STAMP), f"{name}: integer range")
         frame[name] = series.astype("int64")
     for name in PRICES:
         meta.require(frame[name].dtype.kind in "fiu" or len(frame) == 0, f"{name}: real numeric prices")
+        if not isinstance(frame[name].dtype, np.dtype):
+            # Extension iteration retains sparse fill kinds and nullable missing
+            # scalars; astype/to_numpy could turn them into valid-looking numbers.
+            for value in frame[name]:
+                _price(value)
         frame[name] = frame[name].astype("float64")
         meta.require(np.isfinite(frame[name]).all(), "nonfinite price")
         negative = (frame[name] == 0) & np.signbit(frame[name])
@@ -294,7 +301,7 @@ class _Session:
 def read_session(root):
     root = meta.safe_path(root)
     meta.market_version_precheck(root)
-    if not (root / ".pack-lock").exists():
+    if root.is_dir() and not (root / ".pack-lock").exists():
         _check_pending(root)
     with pack_guard(root) as guard:
         session = _Session(root, guard)

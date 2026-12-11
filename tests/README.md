@@ -151,6 +151,13 @@ Windows symlink tests. No browser gate is needed for this executor-only surface.
 
 ## MOEX data foundation and crypto admission
 
+Observation extension-column regressions inspect actual sparse fill scalars before
+public publication, refuse Boolean/temporal/wrong-kind/missing values through
+provider errors, and preserve null-free sparse/nullable numeric readback (including
+wide integers). Root diagnostics cover absent roots, absent parents and regular
+files without mutation. The eleven applicable T03-9 reviewer cases are maintained;
+the two deferred B14 offset-validation-order probes remain historical evidence.
+
 `test_moex_data.py` retains the eight applicable provider-review boundaries:
 temporal scalar refusal through publication, exact mixed signed/unsigned record
 volumes, pending-read membership preservation, idle/historical controls and both
