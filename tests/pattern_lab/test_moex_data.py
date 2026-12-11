@@ -24,6 +24,8 @@ def test_dated_units_case_and_relocation(tmp_path,family,secid):
 def test_exact_large_volume_overflow_and_zero(tmp_path):
     item=source(count=2);item['rows']['volumeContracts']=[2**53+1,1]
     item['rows']['low']=-0.0
+    item['rows']['positiveVolumeLow']=-0.0
+    item['rows']['lastPositiveMinuteOffset']=item['rows']['firstPositiveMinuteOffset'].copy()
     root,ident=published(tmp_path/'pack',item)
     result=data.load_slice(root,ident,start=T,end=T+H,timeframeMinutes=60)
     assert result.bars.volumeContracts.tolist()==[2**53+2]
@@ -60,7 +62,7 @@ def test_scoped_identity_tails_coverage_and_future(tmp_path):
     r3,i3=published(tmp_path/'tail',changed)
     c=data.load_slice(r3,i3,start=T,end=T+90*60000,timeframeMinutes=60)
     assert a.bars.equals(c.bars) and a.inputIdentity!=c.inputIdentity
-    changed=deepcopy(item);changed['rows'].loc[0,'firstObservedMinuteOffset']=2
+    changed=deepcopy(item);changed['rows'].loc[0,['firstObservedMinuteOffset','firstPositiveMinuteOffset','lastPositiveMinuteOffset']]=2
     r4,i4=published(tmp_path/'offset',changed)
     assert data.load_slice(r4,i4,start=T,end=T+90*60000,timeframeMinutes=60).inputIdentity!=a.inputIdentity
 
@@ -196,3 +198,99 @@ def test_v1_is_explicitly_refused_before_decode(tmp_path,monkeypatch):
     for operation in (lambda:data.inspect_pack(root),lambda:data.load_slice(root,ident,start=T,end=T+H)):
         with pytest.raises(DataError) as error:operation()
         assert error.value.error_code=='unsupported_format'
+
+
+def positive_records():
+    rows=data.canonical_rows(source(count=2)['rows']).to_dict('records')
+    rows[0]['volumeContracts']=0
+    rows[0].update(dict.fromkeys(data.POSITIVE))
+    rows[1]['volumeContracts']=2**53+1
+    return rows
+
+
+def test_positive_nulls_physical_roundtrip_and_empty_identity(tmp_path):
+    item=source(count=2);item['rows']=positive_records()
+    root,ident=published(tmp_path/'mixed',item)
+    doc=data.inspect_pack(root,verify=True)['manifest'];path=root/doc['instruments'][0]['prices']
+    pa,pq=data.require_pyarrow();table=pq.read_table(path)
+    for name in data.POSITIVE:
+        assert table[name].null_count==1 and table[name][0].as_py() is None
+    frame=data.read_prices(path)
+    assert all(frame[n].dtype==object and frame[n].iloc[0] is None for n in data.POSITIVE)
+    assert frame.volumeContracts.tolist()==[0,2**53+1]
+    with data.read_session(root) as session:
+        records=session.execution_context(ident,start=T,end=T+H)['rows']
+    assert records==item['rows']
+    assert type(records[1]['firstPositiveMinuteOffset']) is int
+    assert type(records[1]['positiveVolumeOpen']) is float
+    for label,rows in [('zero',records[:1]),('empty',[])]:
+        item['rows']=rows;r,key=published(tmp_path/label,item)
+        a=data.load_slice(r,key,start=T,end=T+H)
+        assert a.inputIdentity==data.load_slice(r,key,start=T,end=T+H).inputIdentity
+        assert all(a.base[n].dtype==object for n in data.POSITIVE)
+
+
+@pytest.mark.parametrize('bad',['missing','floatOffset','boolOffset','nan','pdNA','partial','boolPrice','floatVolume'])
+def test_original_record_and_dataframe_positive_admission(bad):
+    import pandas as pd
+    rows=positive_records()
+    if bad=='missing':rows[0].pop(data.POSITIVE[0])
+    elif bad=='floatOffset':rows[1]['firstPositiveMinuteOffset']=0.0
+    elif bad=='boolOffset':rows[1]['firstPositiveMinuteOffset']=False
+    elif bad=='nan':rows[0]['positiveVolumeOpen']=float('nan')
+    elif bad=='pdNA':rows[0]['positiveVolumeOpen']=pd.NA
+    elif bad=='partial':rows[0]['firstPositiveMinuteOffset']=0
+    elif bad=='boolPrice':rows[1]['positiveVolumeOpen']=True
+    else:rows[1]['volumeContracts']=float(2**53+1)
+    with pytest.raises(DataError):data.canonical_rows(rows)
+    if bad!='missing':
+        frame=pd.DataFrame({n:pd.Series([r[n] for r in rows],dtype=object if n in data.POSITIVE else None) for n in data.COLUMNS})
+        with pytest.raises(DataError):data.canonical_rows(frame)
+
+
+@pytest.mark.parametrize('field,value',[('positiveVolumeOpen',float('nan')),('firstPositiveMinuteOffset',0),('positiveVolumeLow',-0.0)])
+def test_physical_valid_values_cannot_masquerade_as_null(tmp_path,field,value):
+    item=source(count=2);item['rows']=positive_records();root,_=published(tmp_path/'pack',item)
+    path=root/data.inspect_pack(root)['manifest']['instruments'][0]['prices']
+    pa,pq=data.require_pyarrow();table=pq.read_table(path);values=table[field].to_pylist();values[0]=value
+    array=pa.array(values,type=data.arrow_schema().field(field).type,from_pandas=False)
+    assert array[0].is_valid
+    table=table.set_column(table.schema.get_field_index(field),field,array);pq.write_table(table,path)
+    with pytest.raises(DataError,match='nonfinite|presence|signed zero'):data.read_prices(path)
+
+
+@pytest.mark.parametrize('case',['open','close','single','adjacent','volume','nested','containment'])
+def test_positive_row_implied_constraints(case):
+    row=data.canonical_rows(source(count=2)['rows']).to_dict('records')[1]
+    if case=='open':row['positiveVolumeOpen']+=.5
+    elif case=='close':row['positiveVolumeClose']-=.5
+    elif case in ('single','adjacent'):
+        row['lastObservedMinuteOffset']=row['lastPositiveMinuteOffset']=0 if case=='single' else 1
+        row['positiveVolumeHigh']-=.5
+    elif case=='volume':row['volumeContracts']=1
+    elif case=='nested':row['firstObservedMinuteOffset']=1
+    else:row['positiveVolumeHigh']+=1
+    with pytest.raises(DataError):data.canonical_rows([row])
+
+
+def test_positive_signed_zero_publication_and_exact_mask_hash(tmp_path,monkeypatch):
+    import hashlib
+    import numpy as np
+    rows=positive_records();rows[1]['low']=rows[1]['positiveVolumeLow']=-0.0
+    item=source(count=2);item['rows']=rows;root,ident=published(tmp_path/'pack',item)
+    consumed=data.read_prices(root/data.inspect_pack(root)['manifest']['instruments'][0]['prices'])
+    assert not np.signbit(consumed.positiveVolumeLow.iloc[1])
+    calls=[];real=hashlib.sha256
+    class Capture:
+        def __init__(self,body=b''):self.inner=real(body);self.chunks=[];calls.append(self.chunks)
+        def update(self,body):self.chunks.append(body);self.inner.update(body)
+        def hexdigest(self):return self.inner.hexdigest()
+        def digest(self):return self.inner.digest()
+    monkeypatch.setattr(data.hashlib,'sha256',Capture)
+    data.load_slice(root,ident,start=T,end=T+H)
+    chunks=next(c for c in calls if b'moex.positive-volume.v1\0' in c)
+    index=chunks.index(b'moex.positive-volume.v1\0');block=chunks[index:]
+    expected=[b'moex.positive-volume.v1\0',(2).to_bytes(8,'little'),b'\0\1']
+    for n in data.POSITIVE:
+        expected.extend([n.encode()+b'\0',np.array([consumed[n].iloc[1]],dtype='<f8' if n in data.POSITIVE_PRICES else '<i8').tobytes()])
+    assert block==expected

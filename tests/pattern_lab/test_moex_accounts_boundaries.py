@@ -105,7 +105,7 @@ def test_warmup_origin_dependency_activation(tmp_path,use_kind):
 
 @pytest.mark.parametrize('forgery',['delayed','prestart'])
 def test_balanced_entry_witnesses(tmp_path,forgery):
-    item=market();item['rows'].loc[2,['open','high','low','close']]=[100,102,99,101]
+    item=market();item['rows'].loc[2,['open','high','low','close','positiveVolumeOpen','positiveVolumeHigh','positiveVolumeLow','positiveVolumeClose']]=[100,102,99,101]*2
     start=T+2*STEP if forgery=='prestart' else T+STEP
     account=prepared(tmp_path/'lawful',item=item,start=start)
     later=prepared(tmp_path/'forged',item=item,start=start,decisions=[decision(emittedAt=T+2*STEP)])
@@ -254,7 +254,7 @@ def test_fixed_initializer_closure_and_helper_mutation(tmp_path,monkeypatch):
 @pytest.mark.parametrize('phase',['flat','outgoingFee'])
 def test_supported_prefix_fact_without_fictional_prices(tmp_path,phase):
     item=market();item['context']['coverage']=[dict(start=T,end=T+2*STEP,state='covered',reason='yes'),dict(start=T+2*STEP,end=T+4*H,state='unknown',reason='gap')]
-    if phase=='outgoingFee':item['rows'].loc[1,'high']=121
+    if phase=='outgoingFee':item['rows'].loc[1,['high','positiveVolumeHigh']]=121
     account=prepared(tmp_path,item=item,decisions=[] if phase=='flat' else [decision()]);r=checked(account)
     assert (r['unavailable'][0]['lastSupportedTime'],r['unavailable'][0]['lastSupportedPhase'])==(T+2*STEP,'coverageEnd' if phase=='flat' else 'bucketEndAfterFee')
     if phase=='flat':assert len(r['states'])==1 and r['states'][0]['mark'] is None

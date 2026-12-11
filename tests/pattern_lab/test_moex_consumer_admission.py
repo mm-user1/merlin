@@ -117,16 +117,20 @@ def test_existing_provider_ast_restriction_remains_active():
 
 
 def historical_format(root,version):
-    if version==2:return
     from data_provider import moex_manifest as meta
+    from data_provider import moex_data as data
     doc=json.loads((root/'manifest.json').read_bytes())
     for entry in doc['instruments']:
+        path=root/entry['prices'];pa,pq=data.require_pyarrow()
+        table=pq.read_table(path).select(list(data.OBSERVATIONS))
+        pq.write_table(table,path)
+        doc['members'][entry['prices']]=dict(bytes=path.stat().st_size,sha256=meta.file_sha256(path))
         path=root/entry['context'];context=json.loads(path.read_bytes())
         for day in context['calendar']['dates']:
             for revision in day['revisions']:revision.pop('dateScope')
-        path.write_bytes(meta.canonical(context))
+        if version==1:path.write_bytes(meta.canonical(context))
         doc['members'][entry['context']]=dict(bytes=path.stat().st_size,sha256=meta.file_sha256(path))
-    doc['schema']='merlin.moex-market-pack.v1'
+    doc['schema']='merlin.moex-market-pack.v'+str(version)
     doc['generationId']=meta.digest({k:v for k,v in doc.items() if k!='generationId'})
     (root/'manifest.json').write_bytes(meta.canonical(doc))
 

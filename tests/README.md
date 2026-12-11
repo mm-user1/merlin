@@ -2,6 +2,30 @@
 
 ## Single-series MXI account execution
 
+`test_moex_accounts_positive_support.py` exercises actual v3 Parquet and consistent
+MXI fake-ISS collection into v4 accounts: completed leading-zero rejection at
+100,000 RUB, successful mixed entry, interior-zero bracket discrimination in both
+directions, held 100,196 RUB / terminal 100,182 RUB trailing-close collateral,
+zero-volume versus empty time, exact source offsets, signal-bar invariance and
+coherent same-input saved-ledger refusals. The provider tests distinguish physical
+null from valid NaN, original record keys/types, exact wide volumes, signed zero,
+row-implied constraints and the framed positive-group hash. Integrity tests retain
+bucket-65 prefixes outside all complete sample caps, equal/growing append,
+all-zero no-op/recovery and legacy byte/directory-membership preservation.
+Synthetic all-positive financial fixtures explicitly use at least two contracts
+for offsets 0/4. General observation fixtures retain original volume totals with
+one positive minute on their one-contract first row; intentional fixture edits
+update support at source. Publication never fills missing provenance.
+
+For this integration surface run six serial groups: all MOEX accounts and owned
+process/support checks; provider/calendar/publication/consumer admission; ISS,
+collect/update/collector followup/integrity/CLI; shared data provider/source
+attribution and crypto account preparation/execution/verification; complete study
+workers; gzip framing plus twice rebuilt eight examples and separate corrected
+A01 compact. Validate decoded results independently. Keep the fake bootstrap,
+seven native/timer prerequisites, real XML/count inspection and cleanup proof
+before dependent gates. Historical artifacts and original failed evidence remain.
+
 The `test_moex_accounts_boundaries.py` matrix adds effective-frame rescission,
 latched failure clocks, span-based last openings, first released-origin use and
 daily completeness withdrawal/restoration, balanced entry/omission refusals,
@@ -51,11 +75,11 @@ Three predecessor pairs additionally fix retained left boundaries at minutes
 sensitivity when a proved inherited opening needs the earlier geometry. They check
 frames, attributed schedule, consumed clocks and independently validated money.
 
-The v3 `test_moex_accounts_revisions.py` and
+The v4 `test_moex_accounts_revisions.py` and
 `test_moex_accounts_schedule_evidence.py` preserve the independent reviewer
 witnesses and add effective pending lifetimes, closure versus positive reopening,
 ordered active-origin witnesses, guarded pre-start publication truth, exact
-terminal buckets and provider-family reference rules. Prior v1/v2 compacts must
+terminal buckets and provider-family reference rules. Prior v1/v2/v3 compacts must
 be re-prepared from original inputs, never automatically resealed.
 
 For controlled Windows crash gates, use a task-owned external monitor with a

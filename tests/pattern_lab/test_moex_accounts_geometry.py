@@ -89,7 +89,7 @@ def test_required_opening_never_falls_back_to_older_print(tmp_path,support):
     if support=='quarantined':
         item=revisions(item,[(T,True,spans),(t(20),False,[phase(T,t(20)),*spans[1:]])])
         add_date(item,[(t(20),False,[phase(t(20),t(25))])])
-    if support=='zero':item['rows'].loc[len(stamps)-1,'volumeContracts']=0
+    if support=='zero':item['rows'].loc[len(stamps)-1,'volumeContracts']=0;item['rows'].loc[len(stamps)-1,['positiveVolumeOpen','positiveVolumeHigh','positiveVolumeLow','positiveVolumeClose','firstPositiveMinuteOffset','lastPositiveMinuteOffset']]=None
     acc=prepared(tmp_path,item=item,end=t(25));result=execute(acc)
     assert validate(acc,result)
     assert not any(f['kind']=='exit' and f['time']==t(15) for f in result['fills'])

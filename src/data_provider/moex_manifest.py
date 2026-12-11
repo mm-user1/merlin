@@ -9,7 +9,7 @@ import re
 from .errors import DataError
 from .manifest import file_sha256
 
-SCHEMA = "merlin.moex-market-pack.v2"
+SCHEMA = "merlin.moex-market-pack.v3"
 STEP = 300_000
 MAX_JSON = 16 * 1024**2
 MAX_ITEMS = 100_000
@@ -72,6 +72,17 @@ def read_json(path):
         fail(f"invalid JSON {path}: {exc}")
 
 
+def market_version_precheck(root):
+    """Early read-only legacy refusal; guarded admission remains authoritative."""
+    path = safe_path(root / 'manifest.json')
+    if path.is_file():
+        require(path.stat().st_size <= MAX_JSON, 'manifest size limit')
+        value = read_json(path)
+        require(type(value) is dict and value.get('schema') == SCHEMA,
+                'unsupported MOEX market format; preserve original artifacts; recollection requires a new pack',
+                'unsupported_format')
+
+
 def safe_path(root, relative=None):
     """Reject every link/reparse ancestor, including in an absent publication root."""
     root = Path(root).absolute()
@@ -124,7 +135,7 @@ def validate_card(card):
 
 
 def validate_manifest(raw):
-    require(type(raw) is dict and raw.get("schema") == SCHEMA, "unsupported MOEX format; v2 required", "unsupported_format")
+    require(type(raw) is dict and raw.get("schema") == SCHEMA, "unsupported MOEX format; v3 required", "unsupported_format")
     closed(raw, "schema market baseTimeframeMinutes generationId provenance instruments members", "MOEX manifest")
     require((raw["schema"], raw["market"], raw["baseTimeframeMinutes"]) == (SCHEMA, "moexFutures", 5), "unsupported MOEX schema/market/base")
     integer(raw["baseTimeframeMinutes"], "base")

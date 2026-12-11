@@ -164,7 +164,9 @@ def validate(prepared, result):
             require(f['bucket']==f['time'] and not f['synthetic'],'opening bucket/convention')
             require(f['markSource']==f['time']+row['firstOffset']*60000,'opening source')
         elif f['phase']=='bucketEnd':
-            row=rows.get(f['time']-STEP);require(row is not None and f['bucket']==row['time'] and f['time']<=limit,'completed bucket')
+            row=rows.get(f['time']-STEP)
+            require(row is not None and start<=row['time'] and row['end']==f['time'] and f['bucket']==row['time'], 'completed bucket chronology')
+            require(_support(_frame(doc,row['time']),row['time'],row)=='covered' and f['time']<=limit, 'completed bucket support')
             require(not f['synthetic'] and f['markSource']==row['time']+row['lastOffset']*60000,'intrabar source')
         else:require(f['phase']=='terminal' and f['time']==end and f['synthetic'] and f['bucket'] is None and not unsupported,'terminal boundary/null bucket')
         fees+=f['fee']

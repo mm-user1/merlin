@@ -32,6 +32,7 @@ def test_actual_split_subfourhour_tail_and_daily(tmp_path):
 @pytest.mark.parametrize('offset',[2,4])
 def test_sparse_observed_and_covered_empty(tmp_path,offset):
     item=source(stamp=[T]);item['rows'].loc[0,['firstObservedMinuteOffset','lastObservedMinuteOffset']]=offset
+    item['rows'].loc[0,['firstPositiveMinuteOffset','lastPositiveMinuteOffset']]=offset
     result=read(tmp_path,item)
     assert len(result.bars)==1 and len(result.base)==1
     assert result.diagnostics['coveredEmptyDuration']==47*STEP
@@ -149,7 +150,7 @@ def test_irrelevant_evening_revision_and_required_next_boundary(tmp_path):
 
 def test_zero_volume_is_real_and_known_closure_is_not_unknown(tmp_path):
     item=source(stamp=[T],spans=[phase(T,T+H),phase(T+H,T+4*H,False,'holiday')])
-    item['rows']['volumeContracts']=0
+    item['rows']['volumeContracts']=0;item['rows'][['positiveVolumeOpen','positiveVolumeHigh','positiveVolumeLow','positiveVolumeClose','firstPositiveMinuteOffset','lastPositiveMinuteOffset']]=None
     result=read(tmp_path,item)
     assert len(result.bars)==1 and result.bars.volumeContracts.tolist()==[0]
     assert result.diagnostics['eligibleDuration']==H
@@ -310,7 +311,7 @@ def test_unestablished_fragment_and_supported_anchor_missing_prefix(tmp_path):
 @pytest.mark.parametrize('kind',['coverageSplit','phaseSplit','observed','zero','unknown','closure','mixed'])
 def test_covered_empty_union_population(tmp_path,kind):
     item=source(count=1 if kind in ('observed','zero','mixed') else 0)
-    if kind=='zero':item['rows']['volumeContracts']=0
+    if kind=='zero':item['rows']['volumeContracts']=0;item['rows'][['positiveVolumeOpen','positiveVolumeHigh','positiveVolumeLow','positiveVolumeClose','firstPositiveMinuteOffset','lastPositiveMinuteOffset']]=None
     if kind in ('coverageSplit','unknown','mixed'):
         item['context']['coverage']=[dict(start=T,end=T+120000,state='covered',reason='a'),
             dict(start=T+120000,end=T+4*H,state={'unknown':'unknown','mixed':'mixedUnresolved'}.get(kind,'covered'),reason='b')]

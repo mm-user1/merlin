@@ -148,6 +148,16 @@ def minute_values(rows):
     return [(r[0],*(Decimal(v) for v in r[1:5]),r[5]) for r in rows]
 
 
+def positive_summary(minutes, bucket):
+    """Positive support from the same validated, ordered source observations."""
+    positive = [r for r in minutes if r[5] > 0]
+    if not positive:
+        return dict.fromkeys(data.POSITIVE)
+    return dict(zip(data.POSITIVE, (float(positive[0][1]), float(max(r[2] for r in positive)),
+        float(min(r[3] for r in positive)), float(positive[-1][4]),
+        (positive[0][0]-bucket)//60000, (positive[-1][0]-bucket)//60000)))
+
+
 def preserve_sample(old,new,complete):
     retained=minute_values(old)
     observed=minute_values(new)
@@ -265,7 +275,7 @@ def convert(minutes, value, card, start, end, borders, frozen_now, *, prior_pref
             rows.append(dict(timestamp=a,end=b,open=float(observations[0][1]),high=float(max(r[2] for r in observations)),
                 low=float(min(r[3] for r in observations)),close=float(observations[-1][4]),volumeContracts=volume,
                 firstObservedMinuteOffset=(observations[0][0]-a)//60000,lastObservedMinuteOffset=(observations[-1][0]-a)//60000,
-                tradingDate=owner[0],blockStart=owner[1]))
+                tradingDate=owner[0],blockStart=owner[1],**positive_summary(observations,a)))
             counts['quarantinedRows']+=int(status=='mixedUnresolved')
             meta.require(len(rows)<=managed.MAX_ROWS,'managed row ceiling','resource_limit')
         elif observations and not closed:
@@ -278,8 +288,7 @@ def convert(minutes, value, card, start, end, borders, frozen_now, *, prior_pref
         else:diagnostics.append(dict(start=a,end=b,counts=delta))
     while current is not None:
         counts['overfetchMinutes']+=sum(1 for _ in current[1]);current=next(groups,None)
-    frame=pd.DataFrame(rows,columns=data.COLUMNS)
-    return data.canonical_rows(frame,publish=True),calendar.clipped(coverage,start,end,('state','reason')),counts,prefixes,observed_dates,diagnostics
+    return data.canonical_rows(rows,publish=True),calendar.clipped(coverage,start,end,('state','reason')),counts,prefixes,observed_dates,diagnostics
 
 
 def calendar_facts(value,start,end):

@@ -83,7 +83,7 @@ def test_provider_reference_contract(tmp_path):
         prepare_document(doc)
 
 def test_wire_overlong_integer_error():
-    raw = b'{"schema":"moex.account-input.v3","capital":' + b'9' * 4500 + b'}'
+    raw = b'{"schema":"moex.account-input.v4","capital":' + b'9' * 4500 + b'}'
     with pytest.raises(AccountError):
         PreparedAccount(raw)
 

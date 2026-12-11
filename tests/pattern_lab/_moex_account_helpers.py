@@ -2,13 +2,35 @@
 from copy import deepcopy
 from ._moex_helpers import T,H,STEP,source,phase,published,revisions
 from tools.pattern_lab.moex_accounts import prepare
+from data_provider.moex_data import POSITIVE_PRICES, POSITIVE
 
 
 def market(prices=None, **kwargs):
     values=prices or [(101,102,100,101)]*5
     item=source(family='MXI',secId='MMH0',count=len(values),**kwargs)
-    for index,price in enumerate(values):item['rows'].loc[index,['open','high','low','close']]=price
+    # These financial fixtures explicitly assume positive endpoints at 0 and 4.
+    # Two contracts make that support possible, preserving the original clocks.
+    item['rows']['volumeContracts']=item['rows']['volumeContracts'].clip(lower=2)
+    item['rows']['lastPositiveMinuteOffset']=item['rows']['lastObservedMinuteOffset'].astype(object)
+    for index,price in enumerate(values):
+        item['rows'].loc[index,['open','high','low','close']]=price
+        item['rows'].loc[index,list(POSITIVE_PRICES)]=[float(v) for v in price]
     return item
+
+
+def minute_market(recipes):
+    """Explicit synthetic minutes: (minute, open, high, low, close, contracts)."""
+    from decimal import Decimal
+    from data_provider.moex_collect import convert
+    item=source(family='MXI',secId='MMH0',count=0)
+    minutes=[(T+m*60000,*(Decimal(str(v)) for v in prices),volume) for m,*prices,volume in recipes]
+    item['rows']=convert(iter(minutes),item['context']['calendar'],item['card'],T,T+H,(T,T+H),T+2*H)[0]
+    return item
+
+
+def leading_zero_account(tmp_path):
+    item=minute_market([(0,101,102,100,101,1),(5,101,101,101,101,0),(7,120,120,120,120,1)])
+    return prepared(tmp_path,item=item,end=T+2*STEP)
 
 
 def policy(**changes):
@@ -61,7 +83,8 @@ def routes(account,result):
     from moex_execution import validate
     for workers in (1,2):assert run_jobs([AccountJob(account)],workers=workers)==[result]
     packed,metadata=encode(result)
-    assert decode(packed,metadata)==result and validate(account,result)
+    decoded=decode(packed,metadata)
+    assert decoded==result and validate(account,decoded)
 
 
 def checked(account):

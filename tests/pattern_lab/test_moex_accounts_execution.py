@@ -46,13 +46,13 @@ def test_funds_reserve_asymmetry_and_equality(tmp_path,kind):
 
 @pytest.mark.parametrize('offset',[0,2])
 def test_inside_bucket_emission_cannot_enter_earlier_open(tmp_path,offset):
-    item=market();item['rows'].loc[1,'firstObservedMinuteOffset']=offset
+    item=market();item['rows'].loc[1,['firstObservedMinuteOffset','firstPositiveMinuteOffset']]=offset
     r=checked(prepared(tmp_path,item=item,decisions=[decision(emittedAt=T+STEP+120000)]))
     assert r['fills'][0]['time']==T+2*STEP
 
 
 def test_delayed_first_print_keeps_bucket_open_convention(tmp_path):
-    item=market();item['rows'].loc[1,'firstObservedMinuteOffset']=2
+    item=market();item['rows'].loc[1,['firstObservedMinuteOffset','firstPositiveMinuteOffset']]=2
     r=checked(prepared(tmp_path,item=item))
     assert r['fills'][0]['time']==T+STEP and r['fills'][0]['markSource']==T+STEP+120000
     assert r['states'][1]['markAge']==0
@@ -68,7 +68,7 @@ def test_supported_short_closure_carry_terminal_or_next_open(tmp_path,holding):
 
 
 def test_midbucket_decision_sees_held_not_future_touch(tmp_path):
-    item=market();item['rows'].loc[2,['high','close']]=[121,120]
+    item=market();item['rows'].loc[2,['high','close','positiveVolumeHigh','positiveVolumeClose']]=[121,120]*2
     d2=decision(id='second',targetId=f'{T+STEP}:{T+2*STEP}',originalRelease=T+2*STEP,emittedAt=T+2*STEP+60000)
     r=checked(prepared(tmp_path,item=item,decisions=[decision(),d2]))
     assert r['dispositions'][1]['reason']=='held' and r['fills'][-1]['time']==T+3*STEP
@@ -77,7 +77,7 @@ def test_midbucket_decision_sees_held_not_future_touch(tmp_path):
 @pytest.mark.parametrize('case',['empty','bad','replace','warmup','blockExpiry'])
 def test_one_attempt_lifetime(tmp_path,case):
     item=market(stamp=[T,T+2*STEP,T+3*STEP,T+4*STEP,T+5*STEP]);decisions=[decision()]
-    if case=='bad':item['rows'].loc[1,['open','high','low','close']]=[103,104,102,103]
+    if case=='bad':item['rows'].loc[1,['open','high','low','close','positiveVolumeOpen','positiveVolumeHigh','positiveVolumeLow','positiveVolumeClose']]=[103,104,102,103]*2
     if case=='replace':
         # A second valid target was released before emission, while no order was filled.
         item=market();decisions=[decision(emittedAt=T+STEP+1),decision(id='second',targetId=f'{T+STEP}:{T+2*STEP}',originalRelease=T+2*STEP,emittedAt=T+2*STEP)]
@@ -122,7 +122,7 @@ def test_gap_never_restores_authoritative_exposure(tmp_path,covered,prior_breach
 @pytest.mark.parametrize('kind',['zero','restriction','unknownFlat','partial','mixed'])
 def test_unsupported_is_not_empty_success(tmp_path,kind):
     item=market();p=policy();ds=[decision()]
-    if kind=='zero':item['rows'].loc[2,'volumeContracts']=0
+    if kind=='zero':item['rows'].loc[2,'volumeContracts']=0;item['rows'].loc[2,['positiveVolumeOpen','positiveVolumeHigh','positiveVolumeLow','positiveVolumeClose','firstPositiveMinuteOffset','lastPositiveMinuteOffset']]=None
     if kind=='restriction':p['unsupportedExecutionIntervals']=[dict(start=T+2*STEP,end=T+3*STEP,knownAt=T,reason='attributed sale lock',sourceRefs=['synthetic'])]
     if kind in ('unknownFlat','partial'):
         item['context']['coverage'][0]['state']='unknown' if kind=='unknownFlat' else 'partialTail';ds=[]
@@ -242,11 +242,11 @@ def test_all_opening_reasons_one_fee_and_no_future_entry(tmp_path):
 
 
 def test_no_same_open_reentry_but_next_bucket_release_can_enter(tmp_path):
-    item=market();item['rows'].loc[2,['open','high','low','close']]=[120,121,119,120]
+    item=market();item['rows'].loc[2,['open','high','low','close','positiveVolumeOpen','positiveVolumeHigh','positiveVolumeLow','positiveVolumeClose']]=[120,121,119,120]*2
     d2=decision(id='second',targetId=f'{T+STEP}:{T+2*STEP}',originalRelease=T+2*STEP,emittedAt=T+2*STEP)
     r=checked(prepared(tmp_path/'opening',item=item,decisions=[decision(),d2]))
     assert r['dispositions'][1]['reason']=='held' and len(r['fills'])==2
-    item=market();item['rows'].loc[1,'high']=121
+    item=market();item['rows'].loc[1,['high','positiveVolumeHigh']]=121
     r=checked(prepared(tmp_path/'completed',item=item,decisions=[decision(),d2]))
     assert r['dispositions'][1]['reason']=='filled' and len(r['fills'])==4
 

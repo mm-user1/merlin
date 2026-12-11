@@ -32,6 +32,105 @@ def reseal_evidence(root,change):
     state=read(root/managed.STATE);state['evidence'].update(managed.blob(root/managed.EVIDENCE));reseal(root,state)
 
 
+def quoted(stamp,price,volume):
+    return dict(minute(stamp,volume),open=price,high=price,low=price,close=price)
+
+
+@pytest.mark.parametrize('index',[0,64])
+@pytest.mark.parametrize('prefix_kind',['positive','zero','last4'])
+def test_retained_positive_prefix_after_maturation(tmp_path,index,prefix_kind):
+    from .test_moex_collector_followup import reseal_prices
+    end=T+65*STEP;stamp=T+index*STEP
+    rows=[minute(T+i*STEP) for i in range(65) if i!=index]
+    prefix=[quoted(stamp,101,0),quoted(stamp+(4 if prefix_kind=='last4' else 2)*60000,120,int(prefix_kind!='zero'))]
+    rows=sorted(rows+prefix,key=lambda r:r['begin'])
+    req=request(tmp_path/'input',end=end,calendar=cal(end));root=tmp_path/'pack'
+    first=feed(rows,end);first.borders=None  # Withhold the whole range; exact prefix evidence remains.
+    collect.collect(req,root,transport=first,clock=Clock(end+H))
+    mature=deepcopy(rows)
+    if prefix_kind!='last4':mature=sorted(mature+[quoted(stamp+240000,130,0)],key=lambda r:r['begin'])
+    collect.update(req,root,transport=feed(mature,end),clock=Clock(end+H))
+    series=read(root/managed.STATE)['instruments'][0]
+    assert str(stamp) not in series['prefixes'] and managed.verify(root)['integrity']=='verified'
+    records,_=managed.read_evidence(root/managed.EVIDENCE)
+    if index==64:
+        assert all(stamp not in [records[i]['details']['bucket'] for i in ac['sources'] if records[i]['role']=='boundary'] for ac in series['acquisitions'])
+    def corrupt(frame):
+        mask=frame.timestamp==stamp
+        if prefix_kind=='positive':frame.loc[mask,list(data.POSITIVE_PRICES)]=119.
+        elif prefix_kind=='zero':
+            frame.loc[mask,'volumeContracts']=1
+            frame.loc[mask,list(data.POSITIVE_PRICES)]=120.
+            frame.loc[mask,list(data.POSITIVE_OFFSETS)]=2
+        else:
+            # Growth after observed offset four is impossible even with the
+            # original plausible OHLC and a single declared positive minute.
+            frame.loc[mask,'volumeContracts']=2
+    reseal_prices(root,corrupt)
+    data.inspect_pack(root,verify=True)
+    with pytest.raises(DataError,match='positive prefix|sample/physical'):managed.verify(root)
+
+
+@pytest.mark.parametrize('first_volume',[0,1])
+def test_positive_prefix_growing_append_and_refetch_conflict(tmp_path,first_volume):
+    stamp=T+64*STEP;end=stamp+STEP;req=request(tmp_path/'input',end=end,calendar=cal(end));root=tmp_path/'pack'
+    rows=[minute(T+i*STEP) for i in range(64)]+[quoted(stamp,101,0),quoted(stamp+120000,120,first_volume)]
+    collect.collect(req,root,transport=feed(rows,end),clock=Clock(stamp+120000))
+    mature=rows+[quoted(stamp+240000,130,1)]
+    collect.update(req,root,transport=feed(mature,end),clock=Clock(end+180000))
+    assert managed.verify(root)['integrity']=='verified'
+    broken=deepcopy(mature);broken[65].update(open=119,high=119,low=119,close=119)
+    with pytest.raises(DataError,match='ordered minute facts'):
+        collect.update(req,root,transport=feed(broken,end),clock=Clock(end+180000))
+    managed.abort(root)
+
+
+def test_all_zero_managed_noop_and_interrupted_recovery(tmp_path):
+    req=request(tmp_path/'input',end=T+STEP);root=tmp_path/'pack';rows=[quoted(T,101,0),quoted(T+120000,120,0)]
+    collect.collect(req,root,transport=Transport(rows),clock=Clock())
+    before=authoritative(root)
+    assert collect.update(req,root,transport=Transport(rows),clock=Clock())['noOp']
+    assert authoritative(root)==before
+    frame=data.read_prices(root/read(root/'manifest.json')['instruments'][0]['prices'])
+    assert all(v is None for v in frame.loc[0,list(data.POSITIVE)])
+    class Interrupted(Exception):pass
+    def stop(name):
+        if name=='applying':raise Interrupted()
+    with pytest.raises(Interrupted):collect.update(req,root,transport=Transport(rows),clock=Clock(),_failpoint=stop)
+    assert managed.recover(root)['noOp'] and authoritative(root)==before
+    assert managed.verify(root)['integrity']=='verified'
+
+
+def test_same_observations_changed_positive_overlap_refuses(tmp_path):
+    req=request(tmp_path/'input',end=T+STEP);root=tmp_path/'pack'
+    rows=[quoted(T,100,0),quoted(T+60000,105,1),quoted(T+120000,110,0),quoted(T+240000,120,0)]
+    collect.collect(req,root,transport=Transport(rows),clock=Clock())
+    changed=deepcopy(rows);changed[1]['volume']=0;changed[2]['volume']=1
+    with pytest.raises(DataError,match='minute facts|physical overlap'):
+        collect.update(req,root,transport=Transport(changed),clock=Clock())
+    managed.abort(root)
+
+
+@pytest.mark.parametrize('artifact',['market','state','binding','journal','temporary'])
+def test_legacy_v2_refusal_preserves_bytes_and_membership(tmp_path,artifact):
+    from ._moex_helpers import published
+    req=request(tmp_path/'input');root,_=published(tmp_path/'pack')
+    manifest=read(root/'manifest.json')
+    if artifact=='market':manifest['schema']='merlin.moex-market-pack.v2'
+    elif artifact=='state':(root/managed.STATE).write_bytes(meta.canonical(dict(schema='moex.collection.v2')))
+    elif artifact=='binding':manifest['provenance']=['moex.collection.v2:1:'+'0'*64]
+    else:(root/(managed.JOURNAL if artifact=='journal' else managed.TEMP)).write_bytes(meta.canonical(dict(schema='moex.update.v2')))
+    (root/'manifest.json').write_bytes(meta.canonical(manifest));(root/'.pack-lock').unlink()
+    def snapshot():return {p.relative_to(root).as_posix():p.read_bytes() if p.is_file() else None for p in root.rglob('*')}
+    before=snapshot()
+    operations=[lambda:managed.verify(root),lambda:managed.recover(root),lambda:managed.abort(root),
+        lambda:collect.update(req,root,transport=lambda *a:pytest.fail('network on legacy'),clock=Clock())]
+    if artifact=='market':operations.extend([lambda:data.inspect_pack(root),lambda:data.load_slice(root,manifest['instruments'][0]['instrumentId'],start=T,end=T+H)])
+    for operation in operations:
+        with pytest.raises(DataError) as error:operation()
+        assert error.value.error_code=='unsupported_format' and snapshot()==before
+
+
 @pytest.mark.parametrize('change',['close','delete','earlier','gap','empty','unchanged','later'])
 def test_superseded_unsampled_prefix_still_constrains_fetch(tmp_path,change):
     end=T+65*STEP;stamp=end-STEP;req=request(tmp_path/'input',end=end,calendar=cal(end));root=tmp_path/'pack'

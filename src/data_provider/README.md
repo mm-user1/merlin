@@ -92,7 +92,7 @@ Merlin, Strategy Lab and Pattern Lab study/account routes reject its manifest wi
 `unsupported_market`, including mixed legacy/MOEX headers. Crypto preserves ordinary
 unknown extension keys, including nonstring values: only `market="moexFutures"`
 or a string schema beginning `merlin.moex-market-pack.` invokes that reserved guard.
-The new MOEX reader accepts v2 only and explicitly refuses historical v1 with
+The new MOEX reader accepts v3 only and explicitly refuses historical v1/v2 with
 `unsupported_format` before member decoding. V1 development fixtures remain frozen;
 no automatic conversion or old-pin compatibility is provided. The future production
 location is `data/parquet-data/market-data-moex/`; this patch does not populate it.
@@ -125,7 +125,7 @@ revision, 100,000 coverage spans and 2,000,000 price rows per member or requeste
 base-grid interval. Price members are at most 2 GiB. Limits are admission ceilings,
 not a performance certification.
 
-- `manifest.json`: `schema="merlin.moex-market-pack.v2"`, `market="moexFutures"`,
+- `manifest.json`: `schema="merlin.moex-market-pack.v3"`, `market="moexFutures"`,
   `baseTimeframeMinutes=5`, `generationId`, `provenance` (source-reference strings),
   `instruments` and `members`. An instrument entry is `{instrumentId, card, prices,
   context}`. `members` maps every referenced relative path to `{bytes, sha256}`.
@@ -149,10 +149,14 @@ not a performance certification.
   and source-reference strings. Neither value certifies executable accounts.
 - `prices/<instrumentId>.parquet`: exact columns `timestamp`, `end`, `open`,
   `high`, `low`, `close`, `volumeContracts`, `firstObservedMinuteOffset`,
-  `lastObservedMinuteOffset`, `tradingDate`, `blockStart`. Prices are float64,
-  tradingDate is an ISO-date string, every other column int64. Times are UTC ms;
+  `lastObservedMinuteOffset`, `tradingDate`, `blockStart`, followed by
+  `positiveVolumeOpen`, `positiveVolumeHigh`, `positiveVolumeLow`,
+  `positiveVolumeClose`, `firstPositiveMinuteOffset`, `lastPositiveMinuteOffset`.
+  The six appended fields are nullable float64 (prices) and int64 (offsets).
+  The original observation prices are float64,
+  tradingDate is an ISO-date string; other observation fields are int64. Times are UTC ms;
   end equals timestamp+300000. Offsets satisfy 0<=first<=last<=4 and explicitly
-  describe observed source trades; a covered empty bucket has no row. A late first
+  describe observed source minutes, including zero-volume quotes; a covered empty bucket has no row. A late first
   observation is retained. Block start references a declared maximal continuous
   block; mixed-boundary observations remain quarantinable evidence.
 - `context/<instrumentId>.json`: `{calendar,coverage,assurance}`. Calendar is
@@ -182,6 +186,38 @@ No per-minute calendar or precomputed target files are stored. Digest filenames
 avoid case-insensitive Windows collisions. Dated identity hashes canonical venue,
 engine, market, board, exact SECID, listing and maturity. Different decades cannot
 share a short-code identity. Paths reject traversal, aliases and reparse points.
+
+### Observation prices and executable support
+
+Observation OHLC/offsets retain every source minute, including zero volume.
+The six positive fields summarize only minutes with positive contract volume:
+first open, maximum high, minimum low, last close and their first/last offsets.
+One positive minute retains its full OHLC range. Volume is the exact sum of all
+minutes. Positive volume requires all six values; zero volume requires six nulls.
+Covered-empty buckets have no row. Calendar quarantine and unfinished coverage
+remain separate restrictions; a positive subgroup cannot override them.
+
+Positive OHLC must lie inside the observational range and its offsets inside the
+observed extent. Coincident first/last offsets imply equal opening/closing prices.
+A single observed minute, or two adjacent minutes with positive endpoints, requires
+identical OHLC groups. Distinct positive offsets require at least two contracts.
+Wider observation-only extrema remain valid when an interior zero minute is possible.
+These structural checks do not independently authenticate exchange prices.
+
+Canonical frames keep the eleven original dtypes; each new field is an object
+column of native float/int/None. Record admission checks each original mapping's
+closed keys and scalar types before DataFrame inference. DataFrame positive fields
+accept explicit objects or nonnullable primitive numeric columns; float offsets,
+bool numerics, NaN and pandas missing sentinels refuse. Arrow schema, validity and
+finite present prices are checked before pandas conversion. Physical null is not
+valid NaN. Publication normalizes signed zero; stored negative zero refuses.
+Guarded records retain native values/None and exact int64 volumes, including >2^53.
+
+Five-minute and derived signal bars remain observational and keep their original
+columns and release semantics. Only MOEX v4 account preparation projects positive
+support into executable ticks/offsets. The proxy is neither tick data nor a claim
+of guaranteed liquidity or a known intraminute path. Zero-volume off-tick quotes
+are preserved as observations without being converted to executable ticks.
 
 ### Calendar and numerical semantics
 
@@ -280,7 +316,7 @@ coverage assurance. No persistent verification cache is used.
 
 Physical generation is SHA-256 over sorted, compact, ASCII JSON of the complete
 manifest excluding its own generationId. It binds provenance and every member's
-bytes/hash; the manifest is not a member of its own inventory. Semantic slice v2
+bytes/hash; the manifest is not a member of its own inventory. Semantic slice v3
 separately hashes canonical JSON of dated facts/units, exact request, assurance,
 policy `moex.calendar-one-release.v2` and relevant as-of calendar plus clipped/merged
 coverage. Calendar dependencies contain the ordered projected-state transitions
@@ -291,9 +327,13 @@ use clipped components plus fragment references, anchor-establishment and next b
 daily projections use complete scope/completeness/components. Revision IDs, source URLs
 and scope source labels stay physical. These are the same evaluated facts used for
 preparation, not a separate whole-calendar hash or only an output hash. It then appends
-each consumed column name plus NUL followed by ordered little-endian float64/int64
+each of the eleven observation column names plus NUL followed by ordered little-endian float64/int64
 bytes, or canonical JSON for tradingDate strings. Consumed dropped tails and both
-offsets are included. Unused future rows, host paths and provenance-only labels
+offsets are included. Then append ASCII `moex.positive-volume.v1` plus NUL,
+uint64 little-endian consumed row count, one presence byte per row (0 for zero
+volume, 1 otherwise), and each of the six positive-field names plus NUL followed
+by present-row values only as little-endian float64/int64. No null backing bytes
+are hashed. Unused future rows, host paths and provenance-only labels
 are excluded. A new valid digest must still be compared explicitly with any saved
 input pin; it is not proof of equality to that pin. The new reader records its own
 source closure including reused legacy modules, without changing READER_MODULES.
@@ -429,9 +469,9 @@ zero calendar parsing for an update without prefixes.
 
 ### Managed evidence, updates and failure recovery
 
-Managed packs retain the v2 layout and add `collection.json` plus
+Managed packs retain the directory layout and add `collection.json` plus
 `collection-evidence.jsonl.gz`. One canonical manifest provenance string
-`moex.collection.v2:<byte-length>:<sha256>` binds state; state binds exact evidence
+`moex.collection.v3:<byte-length>:<sha256>` binds state; state binds exact evidence
 bytes. State contains only the parent generation, never its own/target hash.
 Producer source hashes cover the MOEX helpers and reused reader dependencies
 separately from unchanged legacy `READER_MODULES`. Fixture packs have no collector
@@ -440,7 +480,7 @@ checks prices/context; `moex-data verify` additionally checks managed relationsh
 
 Closed internal key sets are maintained in `moex_update.py` (`SERIES_KEYS`,
 `ACQUISITION_KEYS`, `SOURCE_KEYS`) and enforced by the offline verifier. The state
-schema is `moex.collection.v2`; JSONL record types are body/chunk/source. Embedded
+schema is `moex.collection.v3`; JSONL record types are body/chunk/source. Embedded
 card/border/daily/local/calendar/prefix payloads use hash-deduplicated consecutive
 <=64 KiB binary chunks, while distinct retrievals remain distinct source facts.
 Ordinary candle pages retain exact query/offset/time/status/length/hash/count/range
@@ -490,11 +530,14 @@ This certifies cooperative process-interruption recovery, not hardware power los
 
 Corrected managed verification/update/recovery/abort explicitly refuse old or unknown
 collector/journal formats with `unsupported_format` before mutation or missing-lock
-creation. Idle historical market-pack v2 prices/context remain ordinarily readable;
-that inspection does not certify corrected managed relationships. No migration occurs.
+creation. Historical market packs also refuse ordinary reads. A bounded read-only market-header
+precheck precedes missing-lock creation; normal guarded validation still follows.
+Pending ownership cannot be manufactured by creating a lock. Supported fixture
+packs remain inspectable; idle old success receipts are not authoritative journals.
+No migration occurs.
 
-The `moex.update.v2` journal has one applying commit point, also for no-op. Before
-that point, the complete `moex.success.v2` receipt and phase revision are staged and
+The `moex.update.v3` journal has one applying commit point, also for no-op. Before
+that point, the complete `moex.success.v3` receipt and phase revision are staged and
 bound, and all target/completion sources and destinations are checked. After it,
 offline recovery must roll forward without another deadline, network call or receipt
 allocation. Applying abort returns exit 4 / `pending_update`. No-op retains every
@@ -593,3 +636,13 @@ not detection of every hypothetical upstream error. Daily live/embedded parsing 
 strict identity/cursor and finite numeric RFUD-column validation. Unknown columns
 retain only typed scalars. Numeric 1 equals 1.0, but not true or string "1"; absent
 columns differ from null. CLOSE and SETTLEPRICE retain their separate meanings.
+
+Every acquisition-referenced historical prefix, including superseded unsampled
+prefixes after maturation, also constrains the physical positive summary. At equal
+volume the six fields must match exactly, including all-null. If volume grows,
+new positives must follow the last observed prefix offset; a prefix ending at 4
+cannot grow. Existing positive open/first offset stay fixed and high/low contain
+the prefix; an all-zero prefix requires the new first positive strictly later.
+Physical comparisons use canonical float64; ordered re-fetch comparisons keep exact
+decimal minute values. Complete retained samples reconstruct all seventeen fields.
+Hash-only page evidence still cannot reconstruct discarded minute values.

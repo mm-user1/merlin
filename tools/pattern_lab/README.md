@@ -6,11 +6,11 @@ tick/kopeck scenarios, independent ledger validation and the existing direct/spa
 worker path. This does not add MOEX Configuration Study/Strategy Screen reports
 or change the crypto account policy. The API guide includes a bounded synthetic
 offline example, supported-prefix stopping and financial/calendar conventions.
-The account v3 contract retains declared released-origin dependencies, causal
+The account v4 contract retains declared released-origin dependencies, causal
 disposition history, exact financial sample phases and separate coverage facts,
-and binds one bounded calendar-publication witness. Unaccepted v1/v2 account
-documents require re-preparation. Market-pack and crypto
-account schemas remain unchanged.
+and binds one bounded calendar-publication witness. Unaccepted v1/v2/v3 account
+documents require re-preparation. MOEX market-pack v3 retains observational signals and adds a six-field positive-volume
+summary for account prices/offsets; all-zero support is null. Crypto schemas are unchanged.
 
 For sparse two-period native execution and exact monthly numerical evidence, see
 the [Strategy Screen backend](strategy_screen/README.md). Its `strategy-screen`,
@@ -372,8 +372,8 @@ remain exclusive; coordinate applications and writers before maintenance.
 
 The shared provider's separate MOEX API supports dated 5m inputs and calendar-aware
 1h/2h/4h/1D preparation; see [its schema/API](../../src/data_provider/README.md#moex-data-foundation).
-It accepts MOEX v2 with explicit revision-local date scopes and v2 semantic pins;
-historical v1 development packs are refused, not silently upgraded. Partial fragments
+It accepts MOEX v3 with explicit revision-local date scopes and v3 semantic pins;
+historical v1/v2 development packs are refused, not silently upgraded. Partial fragments
 retain admissible 5m observations but cannot claim full daily completion or an unknown
 session anchor. Current base and historical diagnostic releases use distinct cutoffs
 with the same classification rules; selected trading-date bounds do not certify
@@ -387,8 +387,8 @@ runs during reads/imports. Initial collect requires an absent root; update requi
 the complete desired roster of a verified managed pack. JSON separates integrity,
 coverage, requested references and no-op; an incomplete no-op exits 1. Ordinary
 price/context verification differs from full managed `moex-data verify`.
-Corrected managed metadata is explicitly v2; legacy managed operations refuse with
-`unsupported_format`. Ordinary idle old v2 price/context inspection stays supported.
+Corrected managed metadata is explicitly v3; legacy managed operations refuse with
+`unsupported_format`. Ordinary old v2 price/context reads also refuse before missing-lock creation.
 No-op adds its operation receipt while preserving authoritative pack bytes. Applying
 transactions must recover forward; abort returns exit 4 / `pending_update`.
 No financial execution, study integration or populated production root is implied.

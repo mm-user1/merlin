@@ -13,8 +13,8 @@ DAY=86_400_000
 MAX_STAMP=4_102_444_800_000
 MAX_ROWS=2_000_000
 MAX_BYTES=8*1024*1024
-SCHEMA='moex.account-input.v3'
-RESULT='moex.account-result.v3'
+SCHEMA='moex.account-input.v4'
+RESULT='moex.account-result.v4'
 CALENDAR_LOSSES=('unknown','unsupported','mixed','coverage_unavailable','calendar_reference_unavailable','eligibilityBoundary','unclassified')
 PHASES={name:i for i,name in enumerate(('initial','coverageEnd','bucketEnd','bucketEndAfterFee','close','terminal','terminalAfterFee','incoming','decision','open','openAfterFee','entry','entryAfterFee'))}
 FINANCIAL=('longInitial','shortInitial','longMaintenance','shortMaintenance','fee')
@@ -176,9 +176,14 @@ def admit(value):
     for r in value['rows']:
         closed(r,'time end open high low close volume firstOffset lastOffset tradingDate blockStart','observation')
         integer(r['time'],'observation time');integer(r['end'],'observation end');require(p['warmupStart']<=r['time']<p['end'] and r['time']%STEP==0 and r['end']==r['time']+STEP,'observation bounds')
-        for k in ('open','high','low','close'):integer(r[k],k,1,10**12)
-        require(r['low']<=min(r['open'],r['close'])<=max(r['open'],r['close'])<=r['high'],'OHLC order')
-        integer(r['volume'],'volume',0,2**63-1);integer(r['firstOffset'],'first offset',0,4);integer(r['lastOffset'],'last offset',r['firstOffset'],4)
+        integer(r['volume'],'volume',0,2**63-1)
+        if r['volume'] == 0:
+            require(all(r[k] is None for k in ('open','high','low','close','firstOffset','lastOffset')), 'zero-volume support must be null')
+        else:
+            for k in ('open','high','low','close'):integer(r[k],k,1,10**12)
+            require(r['low']<=min(r['open'],r['close'])<=max(r['open'],r['close'])<=r['high'],'OHLC order')
+            integer(r['firstOffset'],'first offset',0,4);integer(r['lastOffset'],'last offset',r['firstOffset'],4)
+            require(r['firstOffset']==r['lastOffset'] or r['volume']>=2,'distinct positive offsets require two contracts')
         text(r['tradingDate'],'trading date');integer(r['blockStart'],'block start');stamps.append(r['time'])
     require(stamps==sorted(set(stamps)),'ordered unique observations')
     targets={}

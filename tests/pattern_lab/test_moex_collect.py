@@ -28,7 +28,7 @@ def test_initial_and_exact_noop(tmp_path):
     added=set(after)-set(before)
     assert len(added)==1 and next(iter(added)).startswith('.moex-success-')
     receipt=json.loads(after[next(iter(added))])
-    assert receipt['schema']=='moex.success.v2' and receipt['noOp']
+    assert receipt['schema']=='moex.success.v3' and receipt['noOp']
     managed.validate_operation(receipt['record'],receipt['operation'])
 
 
@@ -70,6 +70,7 @@ def test_sparse_zero_wide_volume_and_covered_empty(tmp_path):
     s=state(root);frame=data.read_prices(root/'prices'/f"{s['instrumentId']}.parquet")
     assert len(frame)==1 and frame.iloc[0].volumeContracts==9007199254740993
     assert [int(frame.iloc[0][k]) for k in ('firstObservedMinuteOffset','lastObservedMinuteOffset')]==[2,3]
+    assert [frame.iloc[0][k] for k in data.POSITIVE_OFFSETS]==[3,3]
     result=data.load_slice(root,s['instrumentId'],start=T,end=T+15*60000)
     assert result.diagnostics['coveredEmptyDuration']==600000
 

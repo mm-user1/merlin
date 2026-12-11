@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
+from numbers import Integral, Real
 from pathlib import Path
 
 import numpy as np
@@ -16,21 +18,38 @@ from .data import require_pyarrow
 from .errors import PendingError
 from .pack_lock import pack_guard
 
-COLUMNS = ("timestamp", "end", "open", "high", "low", "close", "volumeContracts",
+OBSERVATIONS = ("timestamp", "end", "open", "high", "low", "close", "volumeContracts",
            "firstObservedMinuteOffset", "lastObservedMinuteOffset", "tradingDate", "blockStart")
 INTS = ("timestamp", "end", "volumeContracts", "firstObservedMinuteOffset", "lastObservedMinuteOffset", "blockStart")
 PRICES = ("open", "high", "low", "close")
+POSITIVE_PRICES = ("positiveVolumeOpen", "positiveVolumeHigh", "positiveVolumeLow", "positiveVolumeClose")
+POSITIVE_OFFSETS = ("firstPositiveMinuteOffset", "lastPositiveMinuteOffset")
+POSITIVE = (*POSITIVE_PRICES, *POSITIVE_OFFSETS)
+COLUMNS = (*OBSERVATIONS, *POSITIVE)
 TARGETS = ("timestamp", "end", "availableAt", "tradingDate", *PRICES, "volumeContracts")
 POLICY = "moex.calendar-one-release.v2"
 
 
 def arrow_schema():
     pa, _ = require_pyarrow()
-    return pa.schema([(name, pa.string() if name == "tradingDate" else pa.float64() if name in PRICES else pa.int64()) for name in COLUMNS])
+    return pa.schema([(name, pa.string() if name == "tradingDate" else pa.float64() if name in (*PRICES, *POSITIVE_PRICES) else pa.int64()) for name in COLUMNS])
 
 
 def canonical_rows(rows, *, publish=False):
-    frame = pd.DataFrame(rows).copy()
+    if isinstance(rows, pd.DataFrame):
+        frame = rows.copy()
+    else:
+        # Check each original record before inference can invent nulls or coerce
+        # exact integral values to floats. Object columns retain native nulls.
+        records = list(rows)
+        meta.require(len(records) <= meta.MAX_ROWS, "price row limit")
+        for row in records:
+            meta.require(isinstance(row, Mapping) and set(row) == set(COLUMNS), "price record keys")
+            for name in INTS:
+                meta.require(isinstance(row[name], Integral) and not isinstance(row[name], (bool, np.bool_)), f"{name}: exact integers required")
+            for name in PRICES:
+                meta.require(isinstance(row[name], Real) and not isinstance(row[name], (bool, np.bool_)), f"{name}: real numeric prices")
+        frame = pd.DataFrame({name: pd.Series([r[name] for r in records], dtype=object if name in POSITIVE else None) for name in COLUMNS})
     meta.require(set(frame.columns) == set(COLUMNS) and len(frame) <= meta.MAX_ROWS, "price columns/row limit")
     frame = frame.loc[:, list(COLUMNS)]
     for name in INTS:
@@ -45,6 +64,26 @@ def canonical_rows(rows, *, publish=False):
         negative = (frame[name] == 0) & np.signbit(frame[name])
         meta.require(publish or not negative.any(), "noncanonical signed zero")
         frame.loc[negative, name] = 0.0
+    for name in POSITIVE:
+        dtype = frame[name].dtype
+        meta.require(dtype == object or isinstance(dtype, np.dtype) and dtype.kind in ('iu' if name in POSITIVE_OFFSETS else 'fiu'),
+                     f"{name}: object or nonnullable primitive numeric column required")
+        values = []
+        for value in frame[name]:
+            if value is None:
+                values.append(None)
+                continue
+            numeric = Integral if name in POSITIVE_OFFSETS else Real
+            meta.require(isinstance(value, numeric) and not isinstance(value, (bool, np.bool_)), f"{name}: native numeric value or None required")
+            if name in POSITIVE_OFFSETS:
+                meta.require(0 <= value <= 4, "invalid positive offsets")
+                values.append(int(value))
+            else:
+                value = float(value)
+                meta.require(np.isfinite(value), "nonfinite positive price")
+                meta.require(publish or value != 0 or not np.signbit(value), "noncanonical signed zero")
+                values.append(0.0 if value == 0 else value)
+        frame[name] = pd.Series(values, index=frame.index, dtype=object)
     meta.require((frame["timestamp"].diff().dropna() > 0).all(), "duplicate/unordered price rows")
     meta.require(((frame["timestamp"] % meta.STEP) == 0).all() and (frame["end"] == frame["timestamp"] + meta.STEP).all(), "invalid base boundaries")
     meta.require((frame["low"] <= frame[["open", "close"]].min(axis=1)).all() and
@@ -52,6 +91,20 @@ def canonical_rows(rows, *, publish=False):
     meta.require(((frame["firstObservedMinuteOffset"] <= frame["lastObservedMinuteOffset"]) &
                   (frame["lastObservedMinuteOffset"] <= 4)).all(), "invalid observation offsets")
     meta.require(all(type(v) is str for v in frame["tradingDate"]), "tradingDate strings required")
+    for row in frame.itertuples(index=False):
+        group = tuple(getattr(row, name) for name in POSITIVE)
+        meta.require(all(v is None for v in group) if row.volumeContracts == 0 else all(v is not None for v in group), "positive group/volume presence")
+        if row.volumeContracts == 0:
+            continue
+        op, hi, lo, cl, first, last = group
+        meta.require(row.low <= lo <= min(op, cl) <= max(op, cl) <= hi <= row.high, "positive OHLC containment")
+        a, b = row.firstObservedMinuteOffset, row.lastObservedMinuteOffset
+        meta.require(a <= first <= last <= b, "nested positive offsets")
+        meta.require(first == last or row.volumeContracts >= 2, "distinct positive offsets require two contracts")
+        meta.require(a != first or row.open == op, "coincident opening price")
+        meta.require(b != last or row.close == cl, "coincident closing price")
+        if a == b or (b == a + 1 and (first, last) == (a, b)):
+            meta.require((row.open, row.high, row.low, row.close) == group[:4], "fully positive observed extent")
     return frame
 
 
@@ -74,7 +127,15 @@ def read_prices(path, *, start=None, end=None):
     meta.require(file.metadata.num_rows <= meta.MAX_ROWS, "price row limit")
     filters = None if start is None else [("timestamp", ">=", start), ("timestamp", "<", end)]
     table = pq.read_table(path, columns=list(COLUMNS), filters=filters)
-    return canonical_rows(table.to_pandas())
+    # Arrow to_pylist preserves validity separately from valid NaN and retains
+    # int64 offsets/volumes exactly. Admission runs before pandas inference.
+    columns = {name: table[name].to_pylist() for name in COLUMNS}
+    for name, values in columns.items():
+        meta.require(name in POSITIVE or all(v is not None for v in values), "null observation field")
+        if name in (*PRICES, *POSITIVE_PRICES):
+            meta.require(all(v is None or np.isfinite(v) for v in values), "nonfinite stored price")
+    return canonical_rows(pd.DataFrame({name: pd.Series(values, dtype=object if name in POSITIVE or name == 'tradingDate'
+        else 'float64' if name in PRICES else 'int64') for name, values in columns.items()}))
 
 
 def implementation():
@@ -146,7 +207,7 @@ class _Session:
         diagnostics["quarantinedBaseCount"] = int((~mask).sum())
         diagnostics["touchedBytesHashed"] = 2 * sum(self.manifest["members"][entry[k]]["bytes"] for k in ("prices", "context"))
         assurance = context["assurance"]
-        semantics = dict(version="moex.slice.v2", policy=POLICY, instrumentId=instrumentId,
+        semantics = dict(version="moex.slice.v3", policy=POLICY, instrumentId=instrumentId,
                          identity={k: entry["card"][k] for k in ("venue", "engine", "market", "board", "secId", "listing", "maturity", "family", "units")},
                          start=start, end=end, warmupStart=warmup, timeframeMinutes=timeframeMinutes,
                          calendarMode=context["calendar"]["mode"], calendar=dependencies,
@@ -154,9 +215,16 @@ class _Session:
                          assurance={k: assurance[k] for k in ("kind", "provider", "overlapChecked", "tailChecked", "omissionAssumption")})
         digest = hashlib.sha256(meta.canonical(semantics))
         # Column-wise little-endian arrays retain integer volume exactly, including >2^53.
-        for name in COLUMNS:
+        for name in OBSERVATIONS:
             digest.update(name.encode("ascii") + b"\0")
             digest.update(meta.canonical(consumed[name].tolist()) if name == "tradingDate" else consumed[name].to_numpy(dtype="<f8" if name in PRICES else "<i8").tobytes())
+        present = consumed['volumeContracts'] > 0
+        digest.update(b'moex.positive-volume.v1\0')
+        digest.update(len(consumed).to_bytes(8, 'little'))
+        digest.update(present.to_numpy(dtype='u1').tobytes())
+        for name in POSITIVE:
+            digest.update(name.encode('ascii') + b'\0')
+            digest.update(consumed.loc[present, name].to_numpy(dtype='<f8' if name in POSITIVE_PRICES else '<i8').tobytes())
         for key in ("prices", "context"):
             meta.verify_member(self.root, self.manifest, entry[key])
         self.check()
@@ -204,6 +272,7 @@ class _Session:
 @contextmanager
 def read_session(root):
     root = meta.safe_path(root)
+    meta.market_version_precheck(root)
     with pack_guard(root) as guard:
         session = _Session(root, guard)
         try:

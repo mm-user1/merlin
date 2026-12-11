@@ -53,7 +53,7 @@ def test_unknown_between_closed_fragments_is_not_long_break(tmp_path):
 
 
 def test_midbucket_halt_keeps_opening_but_no_hypothetical_touch(tmp_path):
-    item=market();item['rows'].loc[1,['high','close']]=[121,120]
+    item=market();item['rows'].loc[1,['high','close','positiveVolumeHigh','positiveVolumeClose']]=[121,120]*2
     later=[phase(T,T+STEP+120000),phase(T+STEP+120000,T+4*H,False,'halt')]
     item=revisions(item,[(T,True,[phase()]),(T+STEP+120000,True,later)])
     r=checked(prepared(tmp_path,item=item))
@@ -90,7 +90,7 @@ def test_irrelevant_future_revision_and_relocation_identity(tmp_path):
 def test_relevant_dependencies_change_identity(tmp_path,change,monkeypatch):
     from moex_execution import contracts
     first=prepared(tmp_path/'a');item=market();p=policy()
-    if change=='price':item['rows'].loc[3,'close']=102
+    if change=='price':item['rows'].loc[3,['close','positiveVolumeClose']]=102
     if change=='fee':p['rules'][0]['fee']='3'
     if change=='calendar':item['context']['calendar']['dates'][0]['revisions'][0]['components'][0]['reason']='different attributed schedule'
     if change=='helper':

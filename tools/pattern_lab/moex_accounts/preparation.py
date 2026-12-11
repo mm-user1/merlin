@@ -304,8 +304,9 @@ def prepare(root,instrumentId,*,start,end,warmupStart=None,timeframeMinutes=5,po
     with data.read_session(root) as session:
         raw=session.execution_context(instrumentId,start=start,end=end,warmupStart=warmup,timeframeMinutes=timeframeMinutes,targetIds=target_ids)
         card=raw['card'];c.require(card['family']=='MXI','only dated MXI supported')
-        rows=[dict(time=r['timestamp'],end=r['end'],open=price(r['open']),high=price(r['high']),low=price(r['low']),close=price(r['close']),
-            volume=r['volumeContracts'],firstOffset=r['firstObservedMinuteOffset'],lastOffset=r['lastObservedMinuteOffset'],
+        rows=[dict(time=r['timestamp'],end=r['end'],
+            **{name:price(r[field]) if r['volumeContracts'] else None for name,field in zip(data.PRICES,data.POSITIVE_PRICES)},
+            volume=r['volumeContracts'],firstOffset=r['firstPositiveMinuteOffset'],lastOffset=r['lastPositiveMinuteOffset'],
             tradingDate=r['tradingDate'],blockStart=r['blockStart']) for r in raw['rows']]
         targets=sorted(raw['targetEvidence'],key=lambda t:(t['availableAt'],t['id']))
         normalized=[]

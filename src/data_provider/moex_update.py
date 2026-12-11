@@ -29,8 +29,8 @@ STATE='collection.json'
 EVIDENCE='collection-evidence.jsonl.gz'
 JOURNAL='.moex-update.json'
 TEMP='..moex-update.json.tmp'
-STATE_SCHEMA='moex.collection.v2'
-JOURNAL_SCHEMA='moex.update.v2'
+STATE_SCHEMA='moex.collection.v3'
+JOURNAL_SCHEMA='moex.update.v3'
 COMPLETION='completion.json'
 PHASE='phase.json'
 SERIES_KEYS='instrumentId card calendar start end rows coverage counts diagnostics referenceComplete dailyHistory dailyRows acquisitions prefixes'
@@ -84,7 +84,27 @@ def guarded(root):
         check()
 
 
+def _positive_prefix(row, minutes, stamp):
+    """Every acquisition prefix constrains a later physical positive summary."""
+    from .moex_collect import positive_summary
+    prefix = tuple(positive_summary(minutes, stamp).values())
+    volume = sum(r[5] for r in minutes)
+    last_observed = (minutes[-1][0]-stamp)//60000
+    final = row[len(data.OBSERVATIONS):]
+    meta.require(row[6] >= volume, 'retained positive prefix volume')
+    if row[6] == volume:
+        meta.require(final == prefix, 'retained positive prefix exact summary')
+    else:
+        meta.require(final[5] > last_observed, 'retained positive prefix growth offset')
+        if volume:
+            meta.require(final[0] == prefix[0] and final[4] == prefix[4] and
+                         final[1] >= prefix[1] and final[2] <= prefix[2], 'retained positive prefix prices')
+        else:
+            meta.require(final[4] > last_observed, 'retained zero prefix first positive offset')
+
+
 def format_admission(root):
+    meta.market_version_precheck(root)
     for name in (JOURNAL,TEMP):
         if (root/name).is_file():
             try:value=meta.read_json(root/name)
@@ -97,7 +117,7 @@ def format_admission(root):
     if (root/STATE).is_file():
         value=meta.read_json(root/STATE)
         if type(value) is dict and type(value.get('schema')) is str:
-            meta.require(value['schema']==STATE_SCHEMA,'unsupported managed collection format; preserve archive; collect a new v2 pack','unsupported_format')
+            meta.require(value['schema']==STATE_SCHEMA,'unsupported managed collection format; preserve archive; collect a new v3 pack','unsupported_format')
     if (root/'manifest.json').is_file():
         value=meta.read_json(root/'manifest.json')
         if any(isinstance(r,str) and r.startswith('moex.collection.') for r in value.get('provenance',[])):state_binding(value)
@@ -370,7 +390,7 @@ def state_binding(manifest):
     refs=[r for r in manifest['provenance'] if r.startswith('moex.collection.')]
     meta.require(len(refs)==1,'exactly one collector binding required','unmanaged_moex')
     meta.require(refs[0].split(':')[0]==STATE_SCHEMA,'unsupported managed collection format; preserve this archive and create a new v2 managed pack','unsupported_format')
-    match=re.fullmatch(r'moex\.collection\.v2:([1-9][0-9]*):([0-9a-f]{64})',refs[0])
+    match=re.fullmatch(r'moex\.collection\.v3:([1-9][0-9]*):([0-9a-f]{64})',refs[0])
     meta.require(match is not None,'noncanonical collector binding')
     return dict(bytes=int(match[1]),sha256=match[2])
 
@@ -535,6 +555,7 @@ def _verify(root, manifest, resolve=None):
                     meta.require(row[2]==float(first[1]) and row[3]>=float(max(r[2] for r in parsed)) and row[4]<=float(min(r[3] for r in parsed)) and
                         row[6]>=sum(r[5] for r in parsed) and row[7]==(first[0]-stamp)//60000 and row[8]>=(last[0]-stamp)//60000,
                         'retained prefix/physical constraints')
+                    _positive_prefix(row, parsed, stamp)
             # Every saved prefix remains authoritative even beyond the sample cap.
             for stamp,minutes in prefixes.items():
                 if int(stamp) in seen_buckets:continue
@@ -545,6 +566,7 @@ def _verify(root, manifest, resolve=None):
                     meta.require(row[2]==float(parsed[0][1]) and row[3]>=float(max(r[2] for r in parsed)) and row[4]<=float(min(r[3] for r in parsed)) and
                         row[6]>=sum(r[5] for r in parsed) and row[7]==(parsed[0][0]-int(stamp))//60000 and row[8]>=(parsed[-1][0]-int(stamp))//60000,
                         'retained prefix/physical constraints')
+                    _positive_prefix(row, parsed, int(stamp))
             if previous_acquisitions:
                 prior=dict(start=min(x['start'] for x in previous_acquisitions),end=max(x['end'] for x in previous_acquisitions),
                     coverage=merged_coverage,diagnostics=merged_diagnostics,acquisitions=previous_acquisitions)
@@ -778,7 +800,7 @@ def completion(root,doc):
     meta.require(matches(live,info) or matches(stage,info),'missing bound completion','member_integrity')
     path=live if live.exists() else stage;value=meta.read_json(path)
     meta.closed(value,'schema operation generationId noOp outcome record','completion')
-    meta.require(value['schema']=='moex.success.v2' and value['operation']==doc['operation'] and value['generationId']==doc['targetManifest']['generationId'] and
+    meta.require(value['schema']=='moex.success.v3' and value['operation']==doc['operation'] and value['generationId']==doc['targetManifest']['generationId'] and
         type(value['noOp']) is bool and value['noOp']==(doc['baseManifest']==doc['targetManifest']),'completion identity/outcome')
     meta.require(path.read_bytes()==_canonical_record(value),'canonical completion')
     validate_operation(value['record'],doc['operation'])
@@ -844,7 +866,7 @@ def finish(root,doc,manifest,check,*,limit,record,callback=None,ownership_check=
         meta.require(target_state['operations'].get(doc['operation'])==record,'completion/state operation relationship')
     _checkpoint(callback,'targetValidated',check)
     validate_operation(record,doc['operation'])
-    payload=meta.canonical(dict(schema='moex.success.v2',operation=doc['operation'],generationId=manifest['generationId'],noOp=no_op,
+    payload=meta.canonical(dict(schema='moex.success.v3',operation=doc['operation'],generationId=manifest['generationId'],noOp=no_op,
         outcome={k:result[k] for k in ('integrity','coverage','references')},record=record))
     meta.require(len(payload)<=meta.MAX_JSON,'completion byte limit','resource_limit')
     binding=dict(path='.moex-success-'+doc['operation']+'.json',bytes=len(payload),sha256=hashlib.sha256(payload).hexdigest())

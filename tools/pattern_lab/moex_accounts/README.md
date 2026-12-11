@@ -81,7 +81,7 @@ may originate later than its target release, but delivery must never relabel an
 old originating signal as newly released. External formula causality remains the
 caller's responsibility. All bands/brackets must be exactly tick-aligned.
 
-Prepared `moex.account-input.v3` is an immutable canonical bytes value, not a
+Prepared `moex.account-input.v4` is an immutable canonical bytes value, not a
 frozen wrapper around mutable arrays. Documents returned by `.document()` are
 fresh copies. Construction, restore and validation check the nonempty fixed
 implementation inventory. Tick/kopeck arithmetic uses Python integers; decimal
@@ -94,8 +94,8 @@ canonical JSON is capped at 8 MiB with scalar/collection preflight and streamed
 encoding; the example/canary use 1 MiB. Decisions cannot exceed released targets;
 financial/restriction records are capped at 100,000, other rows at provider caps.
 `prepare_document` accepts a decoded dictionary; `PreparedAccount` accepts only
-canonical JSON bytes. Both dispatch the version before checking v3 fields.
-Unaccepted v1/v2 development artifacts must be re-prepared from their original
+canonical JSON bytes. Both dispatch the version before checking v4 fields.
+Unaccepted v1/v2/v3 development artifacts must be re-prepared from their original
 inputs; automatic resealing or compatibility execution is not provided. Nested
 field families are closed and exact: bool cannot substitute for a monetary,
 timestamp, quantity or ratio integer. Negative output debt remains valid.
@@ -169,7 +169,7 @@ an alternative witness farther right cannot shorten it or backdate its clock.
 Withdrawal covers only actually removed membership, irrespective of eligibility.
 Restoration clears only the restored pieces; neighboring removals from different
 notice groups remain separate episodes. A scope extension can enlarge the fixed
-window and date its establishment later. No raw history is serialized in v3.
+window and date its establishment later. No raw history is serialized in v4.
 
 Provenance retains SHA-256 reader/generation IDs, validated card financial
 references, timeframe, 1–128 coverage source references and excluded restrictions.
@@ -182,6 +182,28 @@ restrictions 1–64. Each is a trimmed, nonempty string of at most 4096 characte
 non-ASCII is valid. These rules do not normalize unrelated free-form attribution.
 The fixed source closure includes initialized `study/context.py` as well as the
 execution, preparation, worker-dispatch and provider helpers.
+
+The v4 row retains its existing shape: `open/high/low/close` are exact ticks of
+provider `positiveVolumeOpen/High/Low/Close`; `firstOffset/lastOffset` are the
+positive minute offsets. All six are JSON null when volume is zero. Positive rows
+require bounded exact integers, ordered OHLC/offsets and at least two contracts
+when first and last positive offsets differ. Admission occurs before workers.
+No observation fallback or old-format promotion is provided. Re-prepare old
+accounts from valid new-format source inputs; preserve historical artifacts.
+
+A present all-zero row stops the usable prefix as `zeroVolume`, whether flat or
+held; held exposure keeps its last supported state. It is not covered-empty time.
+Entry, bracket, collateral, holding and terminal checks consume positive support
+only. The independent validator establishes outgoing in-period, covered, usable,
+positive support before completed-bucket offset arithmetic. Warmup is not tradable;
+a lawful outgoing completion can still precede incoming support loss at that clock.
+
+For example, zero-volume 101 at minute 5 and positive 120 at minute 7 retain
+observation open 101/offset 0 but execute from 120/offset 2. A frozen 100?102 band
+rejects at bucket opening, completing at 100,000 RUB with no fills/fees. The actual
+source minute is disclosed even though execution uses the existing bucket-time
+idealization. Signals still see observational five-minute/derived bars. This proxy
+is not proof of liquidity or the path of individual trades.
 
 ## Clocks, eligibility and finance
 
@@ -220,7 +242,7 @@ emissions, including an ignored emission at the first printed opening.
 The open is the first positive-volume print under the disclosed bucket-time
 idealization. Source offsets are retained; opening mark age is floored at zero
 when this modeled opening precedes that source minute. Close mark age uses the
-last observed minute, with availability at bucket end. Unknown/mixed/partial
+last positive-volume minute, with availability at bucket end. Unknown/mixed/partial
 time, a present zero-volume row or an explicit unsupported restriction stops
 authoritative continuation even while flat. A later quote cannot restore an
 unknown exposure path. In-period contradictory notices preserve earlier-as-of
@@ -232,7 +254,7 @@ the empty 15–20 bucket at 15; a restoration at 16 cannot undo that stop.
 Outgoing supported effects precede incoming loss and cutoff remains exclusive.
 Structural arithmetic avoids enumerating long empty ranges. Revised coverage
 must tile each consumed fact contiguously, including every interior adjacency,
-and preserve its state, eligibility, date and block owner. Public v3 disjoint
+and preserve its state, eligibility, date and block owner. Public v4 disjoint
 spans remain admissible; a hole discovered in consumed support stops at discovery.
 
 Continuously explicit closures >=24 hours trigger flatten at the last scheduled
@@ -334,7 +356,7 @@ phase. Contradictions intersect retained intervals, even without price samples.
 
 ## Results and independent validation
 
-`moex.account-result.v3` contains dispositions/cancellations, timed fills, trades,
+`moex.account-result.v4` contains dispositions/cancellations, timed fills, trades,
 sampled states, all failure categories, diagnostic facts and result/input/source
 identities. Authoritative money is **kopecks**, prices are **ticks**, quantities
 are signed whole contracts; return and drawdown use numerator/denominator pairs.

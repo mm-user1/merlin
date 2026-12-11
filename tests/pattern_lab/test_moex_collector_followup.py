@@ -91,8 +91,14 @@ def reseal_prices(root,change):
 def test_complete_sample_constrains_resealed_physical_values(tmp_path,field,value):
     cal=source(count=0,spans=[phase(T,T+180000),phase(T+180000,T+300000,False,'halt')],scope=(T,T+300000))['context']['calendar']
     _,root,_=one(tmp_path,[minute(T+i*60000,v) for i,v in enumerate([294,291,293,62])],cal)
-    reseal_prices(root,lambda frame:frame.__setitem__(field,value))
-    # The resealed member remains a valid ordinary physical/context v2 artifact.
+    def change(frame):
+        frame[field]=value
+        # Preserve this test's structurally plausible all-positive forgery.
+        linked=dict(zip(data.PRICES,data.POSITIVE_PRICES))
+        linked.update(zip(('firstObservedMinuteOffset','lastObservedMinuteOffset'),data.POSITIVE_OFFSETS))
+        if field in linked:frame[linked[field]]=value
+    reseal_prices(root,change)
+    # The resealed member remains a valid ordinary physical/context artifact.
     data.inspect_pack(root,verify=True)
     with pytest.raises(DataError,match='sample/physical'):managed.verify(root)
 

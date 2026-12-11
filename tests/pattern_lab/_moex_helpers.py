@@ -5,6 +5,7 @@ import pandas as pd
 from tools import pattern_lab  # canonical shared-provider bootstrap
 from data_provider.moex_manifest import STEP, UNITS, dated_id
 from data_provider.moex_publication import publish_pack
+from data_provider.moex_data import POSITIVE_PRICES, POSITIVE_OFFSETS
 
 T = 1_577_836_800_000  # 2020-01-01 UTC
 H = 3_600_000
@@ -34,6 +35,12 @@ def source(*, family="Si", secId="SiH0", spans=None, stamp=None, count=48, scope
                               volumeContracts=i+1,firstObservedMinuteOffset=0,lastObservedMinuteOffset=4,
                               tradingDate="2020-01-01",blockStart=next((anchors[p["start"]] for p in spans if p["eligible"] and p["start"] < t+STEP <= p["end"]), spans[0]["start"]))
                          for i,t in enumerate(stamps)], columns=("timestamp","end","open","high","low","close","volumeContracts","firstObservedMinuteOffset","lastObservedMinuteOffset","tradingDate","blockStart"))
+    # Explicit synthetic support: row zero has one positive minute at offset 0;
+    # later rows have positive endpoints. Observation-only quotes may end at 4.
+    for original, positive in zip(('open','high','low','close'), POSITIVE_PRICES):
+        rows[positive] = pd.Series(rows[original].tolist(), dtype=object)
+    rows[POSITIVE_OFFSETS[0]] = pd.Series([0]*len(rows), dtype=object)
+    rows[POSITIVE_OFFSETS[1]] = pd.Series([0 if i == 0 else 4 for i in range(len(rows))], dtype=object)
     context = dict(calendar=dict(mode="reconstructedZeroLatency", dates=[dict(tradingDate="2020-01-01",revisions=[
         dict(revisionId="r0",supersedes=None,knownAt=None,complete=complete,components=spans,sourceRefs=["synthetic"],
              dateScope=None if scope is None else dict(start=scope[0],end=scope[1],sourceRefs=["explicit synthetic date scenario"]))])]),
