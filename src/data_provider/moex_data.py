@@ -35,6 +35,21 @@ def arrow_schema():
     return pa.schema([(name, pa.string() if name == "tradingDate" else pa.float64() if name in (*PRICES, *POSITIVE_PRICES) else pa.int64()) for name in COLUMNS])
 
 
+def _numeric(value, kind):
+    # NumPy durations can satisfy Integral/Real; conversion loses their kind.
+    return isinstance(value, kind) and not isinstance(value, (bool, np.bool_, np.datetime64, np.timedelta64))
+
+
+def _price(value):
+    meta.require(_numeric(value, Real), "real numeric prices required")
+    try:
+        value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        meta.require(False, "price outside finite float64 range")
+    meta.require(np.isfinite(value), "nonfinite price")
+    return value
+
+
 def canonical_rows(rows, *, publish=False):
     if isinstance(rows, pd.DataFrame):
         frame = rows.copy()
@@ -46,10 +61,13 @@ def canonical_rows(rows, *, publish=False):
         for row in records:
             meta.require(isinstance(row, Mapping) and set(row) == set(COLUMNS), "price record keys")
             for name in INTS:
-                meta.require(isinstance(row[name], Integral) and not isinstance(row[name], (bool, np.bool_)), f"{name}: exact integers required")
+                meta.require(_numeric(row[name], Integral), f"{name}: exact integers required")
+                meta.require(0 <= int(row[name]) <= (2**63-1 if name == "volumeContracts" else meta.MAX_STAMP), f"{name}: integer range")
             for name in PRICES:
-                meta.require(isinstance(row[name], Real) and not isinstance(row[name], (bool, np.bool_)), f"{name}: real numeric prices")
-        frame = pd.DataFrame({name: pd.Series([r[name] for r in records], dtype=object if name in POSITIVE else None) for name in COLUMNS})
+                _price(row[name])
+        frame = pd.DataFrame({name: pd.Series(
+            [int(r[name]) if name in INTS else r[name] for r in records],
+            dtype="int64" if name in INTS else object if name in POSITIVE else None) for name in COLUMNS})
     meta.require(set(frame.columns) == set(COLUMNS) and len(frame) <= meta.MAX_ROWS, "price columns/row limit")
     frame = frame.loc[:, list(COLUMNS)]
     for name in INTS:
@@ -74,13 +92,12 @@ def canonical_rows(rows, *, publish=False):
                 values.append(None)
                 continue
             numeric = Integral if name in POSITIVE_OFFSETS else Real
-            meta.require(isinstance(value, numeric) and not isinstance(value, (bool, np.bool_)), f"{name}: native numeric value or None required")
+            meta.require(_numeric(value, numeric), f"{name}: native numeric value or None required")
             if name in POSITIVE_OFFSETS:
                 meta.require(0 <= value <= 4, "invalid positive offsets")
                 values.append(int(value))
             else:
-                value = float(value)
-                meta.require(np.isfinite(value), "nonfinite positive price")
+                value = _price(value)
                 meta.require(publish or value != 0 or not np.signbit(value), "noncanonical signed zero")
                 values.append(0.0 if value == 0 else value)
         frame[name] = pd.Series(values, index=frame.index, dtype=object)
@@ -160,17 +177,21 @@ class MoexSlice:
     implementation: dict
 
 
+def _check_pending(root):
+    # Contents confer no recovery authority: even partial/foreign markers bar reads.
+    if any((root/name).exists() or (root/name).is_symlink() for name in (".moex-update.json", "..moex-update.json.tmp", ".collection.json.tmp", ".manifest.json.tmp")) or any(root.glob('.moex-stage-*')):
+        raise PendingError("MOEX managed update is pending; use explicit offline recover/abort.")
+    path = meta.safe_path(root / "manifest.json")
+    if not path.is_file():
+        raise PendingError("MOEX publication is absent/incomplete; inspect the owned root before retrying.")
+    meta.require(not (root / ".moex-incomplete.json").exists(), "incomplete publication", "pending_publication")
+    return path
+
+
 class _Session:
     def __init__(self, root, guard):
         self.root, self.guard, self.active = root, guard, True
-        # A partial/foreign marker is still a barrier, before trusting a manifest.
-        # Keep this local: ordinary readers do not import acquisition/recovery code.
-        if any((root/name).exists() or (root/name).is_symlink() for name in (".moex-update.json","..moex-update.json.tmp", ".collection.json.tmp", ".manifest.json.tmp")) or any(root.glob('.moex-stage-*')):
-            raise PendingError("MOEX managed update is pending; use explicit offline recover/abort.")
-        path = meta.safe_path(root / "manifest.json")
-        if not path.is_file():
-            raise PendingError("MOEX publication is absent/incomplete; inspect the owned root before retrying.")
-        meta.require(not (root / ".moex-incomplete.json").exists(), "incomplete publication", "pending_publication")
+        path = _check_pending(root)
         meta.require(path.stat().st_size <= meta.MAX_JSON, "manifest size limit")
         self.raw = path.read_bytes()
         self.manifest = meta.validate_manifest(meta.read_json(path))
@@ -273,6 +294,8 @@ class _Session:
 def read_session(root):
     root = meta.safe_path(root)
     meta.market_version_precheck(root)
+    if not (root / ".pack-lock").exists():
+        _check_pending(root)
     with pack_guard(root) as guard:
         session = _Session(root, guard)
         try:

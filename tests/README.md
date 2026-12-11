@@ -151,6 +151,14 @@ Windows symlink tests. No browser gate is needed for this executor-only surface.
 
 ## MOEX data foundation and crypto admission
 
+`test_moex_data.py` retains the eight applicable provider-review boundaries:
+temporal scalar refusal through publication, exact mixed signed/unsigned record
+volumes, pending-read membership preservation, idle/historical controls and both
+independently validated outgoing-target/A01 same-pack financial cases. Small
+matrices cover original and positive fields, explicit object columns, genuine
+numeric scalars, integer bounds/empty dtypes and every pending marker with missing
+or existing locks. The deferred historical B13 remediation wording is separate.
+
 The v2 follow-up adds revision-local scope/partition admission, incomplete fragments,
 withdrawal/restoration identity (including equal-output histories), simultaneous
 cross-date notices, historical ambiguity, empty-candidate and overlap release controls,

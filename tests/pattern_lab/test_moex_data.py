@@ -1,11 +1,18 @@
 from copy import deepcopy
+from datetime import datetime, timedelta
+from fractions import Fraction
+import hashlib
 import json
 import shutil
 
+import numpy as np
+import pandas as pd
 import pytest
 from data_provider import moex_data as data, moex_manifest as meta
-from data_provider.errors import DataError
-from ._moex_helpers import T,H,source,published,revisions,phase
+from data_provider.errors import DataError, DataProviderError, PendingError
+from moex_execution import execute, validate
+from ._moex_helpers import T,H,STEP,source,published,revisions,phase
+from ._moex_account_helpers import minute_market, prepared
 
 
 @pytest.mark.parametrize('family,secid',[('MXI','MMH0'),('CR','CRH0'),('Si','SiH0'),('BR','BRF0')])
@@ -294,3 +301,233 @@ def test_positive_signed_zero_publication_and_exact_mask_hash(tmp_path,monkeypat
     for n in data.POSITIVE:
         expected.extend([n.encode()+b'\0',np.array([consumed[n].iloc[1]],dtype='<f8' if n in data.POSITIVE_PRICES else '<i8').tobytes()])
     assert block==expected
+
+
+# Maintained provider boundaries promoted from the T03-8 independent review.
+def membership(root):
+    return {
+        p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
+        for p in root.rglob("*")
+    }
+
+
+@pytest.mark.parametrize("operation,marker", [("inspect", ".moex-update.json"), ("read", "..moex-update.json.tmp")])
+def test_legacy_pending_read_preserves_membership(tmp_path, operation, marker):
+    root, ident = published(tmp_path / "pack", source(count=1))
+    (root / marker).write_bytes(meta.canonical({"schema": "moex.update.v2"}))
+    (root / ".pack-lock").unlink()
+    before = membership(root)
+    with pytest.raises(DataProviderError) as err:
+        if operation == "inspect":
+            data.inspect_pack(root, verify=True)
+        else:
+            data.load_slice(root, ident, start=T, end=T + H)
+    after = membership(root)
+    print(operation, marker, err.value.error_code, "added", sorted(after.keys() - before.keys()))
+    assert after == before, "An ordinary pending refusal changed the directory"
+
+
+def test_current_and_legacy_market_controls(tmp_path):
+    root, _ = published(tmp_path / "current", source(count=1))
+    (root / ".pack-lock").unlink()
+    assert data.inspect_pack(root, verify=True)["verified"] and (root / ".pack-lock").is_file()
+    root = tmp_path / "historical"
+    root.mkdir()
+    (root / "manifest.json").write_bytes(meta.canonical({"schema": "merlin.moex-market-pack.v2"}))
+    before = membership(root)
+    with pytest.raises(DataError) as err:
+        data.inspect_pack(root, verify=True)
+    assert err.value.error_code == "unsupported_format" and membership(root) == before
+
+
+@pytest.mark.parametrize("field", ["firstPositiveMinuteOffset", "positiveVolumeOpen"])
+def test_duration_scalar_cannot_be_a_price_or_offset(tmp_path, field):
+    item = source(count=1)
+    records = item["rows"].to_dict("records")
+    records[0][field] = np.timedelta64(int(records[0][field]), "ns")
+    item["rows"] = records
+    try:
+        root, ident = published(tmp_path / "duration", item)
+    except DataError:
+        return
+    with data.read_session(root) as session:
+        value = session.execution_context(ident, start=T, end=T + STEP)["rows"][0][field]
+    pytest.fail(f"{records[0][field]!r} published as {type(value).__name__} {value!r} in {field}")
+
+
+def test_integral_record_volume_round_trip(tmp_path):
+    item = source(count=2)
+    records = item["rows"].to_dict("records")
+    records[0]["volumeContracts"] = np.int64(1)
+    records[1]["volumeContracts"] = np.uint64(2**53 + 1)
+    item["rows"] = records
+    root, ident = published(tmp_path / "wide", item)
+    with data.read_session(root) as session:
+        values = [r["volumeContracts"] for r in session.execution_context(ident, start=T, end=T + 2 * STEP)["rows"]]
+    assert values == [1, 2**53 + 1] and all(type(v) is int for v in values)
+
+
+def test_supported_outgoing_bracket_at_incoming_zero(tmp_path):
+    item = minute_market([(0, 101, 102, 100, 101, 1), (7, 101, 121, 100, 120, 1), (10, 96, 96, 96, 96, 0)])
+    account = prepared(tmp_path, item=item, end=T + 3 * STEP)
+    result = execute(account)
+    assert validate(account, result)
+    assert [(f["phase"], f["price"], f["markSource"]) for f in result["fills"]] == [
+        ("open", 2020, T + 7 * 60000), ("bucketEnd", 2400, T + 7 * 60000)
+    ]
+    assert result["fills"][1]["time"] == T + 2 * STEP and result["fills"][1]["reasons"] == ["target"]
+    assert result["unavailable"][0]["reason"] == "zeroVolume" and result["unresolvedExposure"] == 0
+    assert result["diagnostic"]["equity"] == 10130200 and result["diagnostic"]["fees"] == 2800
+
+
+def test_leading_zero_observation_and_execution_same_pack(tmp_path):
+    from tools.pattern_lab.moex_accounts import prepare
+    from tests.pattern_lab._moex_account_helpers import policy, decision
+
+    item = minute_market([(0, 101, 102, 100, 101, 1), (5, 101, 101, 101, 101, 0), (7, 120, 120, 120, 120, 1)])
+    root, ident = published(tmp_path / "leading", item)
+    window = dict(start=T + STEP, end=T + 2 * STEP, warmupStart=T)
+    with data.read_session(root) as session:
+        rows = session.execution_context(ident, **window)["rows"]
+        row = rows[1]
+        assert [row[k] for k in data.OBSERVATIONS] == [
+            T + STEP, T + 2 * STEP, 101.0, 120.0, 101.0, 120.0, 1, 0, 2, "2020-01-01", T
+        ]
+        assert [row[k] for k in data.POSITIVE] == [120.0] * 4 + [2, 2]
+        bars = session.load_slice(ident, **window).bars
+        assert bars.iloc[-1].open == 101 and bars.iloc[-1].close == 120
+    account = prepare(root, ident, **window, policy=policy(), decisions=[decision()])
+    result = execute(account)
+    assert validate(account, result) and result["completed"] and result["fills"] == []
+    assert result["dispositions"][0]["reason"] == "outsideFrozenBand"
+    assert result["diagnostic"]["equity"] == 10000000 and result["diagnostic"]["fees"] == 0
+
+
+@pytest.mark.parametrize('representation', ['records', 'objectColumn'])
+@pytest.mark.parametrize('field,value', [
+    ('timestamp', np.timedelta64(T, 'ns')),
+    ('end', np.datetime64('2020-01-01')),
+    ('volumeContracts', np.timedelta64(1, 's')),
+    ('firstObservedMinuteOffset', timedelta(0)),
+    ('lastObservedMinuteOffset', np.timedelta64('NaT')),
+    ('blockStart', pd.NaT),
+    ('open', np.timedelta64(1, 'ns')),
+    ('high', np.datetime64('NaT')),
+    ('low', datetime(2020, 1, 1)),
+    ('close', pd.Timedelta(1, 'ns')),
+    ('positiveVolumeOpen', np.timedelta64(1, 'ns')),
+    ('positiveVolumeHigh', np.timedelta64(1, 'ms')),
+    ('positiveVolumeLow', np.datetime64('NaT')),
+    ('positiveVolumeClose', pd.NaT),
+    ('firstPositiveMinuteOffset', np.timedelta64(0, 'ns')),
+    ('lastPositiveMinuteOffset', np.timedelta64('NaT')),
+])
+def test_temporal_publication_refusal(tmp_path, representation, field, value):
+    item = source(count=1)
+    if representation == 'records':
+        item['rows'] = item['rows'].to_dict('records')
+        item['rows'][0][field] = value
+    else:
+        item['rows'][field] = pd.Series([value], dtype=object)
+    with pytest.raises(DataError):
+        published(tmp_path/'temporal', item)
+
+
+@pytest.mark.parametrize('field,value', [
+    ('positiveVolumeOpen', True), ('positiveVolumeOpen', '1'),
+    ('positiveVolumeOpen', 1+0j), ('positiveVolumeOpen', [1]),
+    ('positiveVolumeOpen', float('inf')), ('positiveVolumeOpen', 10**400),
+    ('open', 10**400), ('open', Fraction(10)), ('firstPositiveMinuteOffset', 0.0),
+    ('firstPositiveMinuteOffset', np.bool_(False)),
+])
+def test_nonnumeric_publication_domain_errors(tmp_path, field, value):
+    item = source(count=1); item['rows'] = item['rows'].to_dict('records')
+    item['rows'][0][field] = value
+    with pytest.raises(DataError):
+        published(tmp_path/'invalid', item)
+
+
+@pytest.mark.parametrize('representation', ['records', 'objectPositive'])
+def test_genuine_numeric_scalar_publication(tmp_path, representation):
+    item = source(count=1); rows = item['rows'].to_dict('records')
+    for field in (*data.INTS, *data.POSITIVE_OFFSETS):
+        rows[0][field] = np.int64(rows[0][field])
+    for field in (*data.PRICES, *data.POSITIVE_PRICES):
+        rows[0][field] = np.int64(rows[0][field])
+    rows[0]['high'] = np.float32(rows[0]['high'])
+    rows[0]['positiveVolumeHigh'] = np.float64(rows[0]['positiveVolumeHigh'])
+    item['rows'] = rows if representation == 'records' else pd.DataFrame({
+        n: pd.Series([rows[0][n]], dtype=object if n in data.POSITIVE else None) for n in data.COLUMNS})
+    root, ident = published(tmp_path/'numeric', item)
+    with data.read_session(root) as session:
+        result = session.execution_context(ident, start=T, end=T+STEP)['rows'][0]
+    assert result == rows[0]
+    assert all(type(result[n]) is int for n in (*data.INTS, *data.POSITIVE_OFFSETS))
+    assert all(type(result[n]) is float for n in (*data.PRICES, *data.POSITIVE_PRICES))
+
+
+@pytest.mark.parametrize('volumes', [(1, 2**53+1), (np.int64(1), np.int64(2**53+1)),
+                                     (np.uint64(1), np.uint64(2**63-1))])
+def test_integer_record_controls(tmp_path, volumes):
+    item = source(count=2); item['rows'] = item['rows'].to_dict('records')
+    for row, volume in zip(item['rows'], volumes): row['volumeContracts'] = volume
+    root, ident = published(tmp_path/'integers', item)
+    with data.read_session(root) as session:
+        values = [r['volumeContracts'] for r in session.execution_context(ident, start=T, end=T+2*STEP)['rows']]
+    assert values == list(volumes) and all(type(v) is int for v in values)
+
+
+@pytest.mark.parametrize('field', data.INTS)
+@pytest.mark.parametrize('kind', ['overflow', 'float', 'bool'])
+def test_original_integer_field_admission(field, kind):
+    rows = source(count=1)['rows'].to_dict('records')
+    limit = 2**63-1 if field == 'volumeContracts' else meta.MAX_STAMP
+    rows[0][field] = np.uint64(limit+1) if kind == 'overflow' else float(rows[0][field]) if kind == 'float' else False
+    with pytest.raises(DataError): data.canonical_rows(rows)
+
+
+def test_integer_dataframe_provenance_and_empty_dtypes():
+    frame = source(count=1)['rows']; frame['volumeContracts'] = frame.volumeContracts.astype(float)
+    with pytest.raises(DataError): data.canonical_rows(frame)
+    empty = data.canonical_rows([])
+    assert list(empty.columns) == list(data.COLUMNS) and len(empty) == 0
+    assert all(empty[n].dtype == np.dtype('int64') for n in data.INTS)
+    assert all(empty[n].dtype == np.dtype('float64') for n in data.PRICES)
+    assert all(empty[n].dtype == object for n in data.POSITIVE)
+    assert empty.tradingDate.dtype == object
+
+
+@pytest.mark.parametrize('marker,operation,existing', [
+    ('.moex-update.json', 'read', False),
+    ('..moex-update.json.tmp', 'inspect', False),
+    ('.collection.json.tmp', 'inspect', False),
+    ('.manifest.json.tmp', 'read', False),
+    ('.moex-stage-partial', 'inspect', False),
+    ('.moex-incomplete.json', 'read', False),
+    ('.moex-update.json', 'inspect', True),
+    ('.moex-stage-partial', 'read', True),
+    ('.moex-incomplete.json', 'inspect', True),
+])
+def test_pending_barrier_membership(tmp_path, marker, operation, existing):
+    root, ident = published(tmp_path/'pack', source(count=1))
+    path = root/marker
+    if marker.startswith('.moex-stage-'): path.mkdir()
+    else: path.write_bytes(b'{partial foreign marker')
+    if not existing: (root/'.pack-lock').unlink()
+    before = membership(root)
+    with pytest.raises(DataProviderError) as error:
+        if operation == 'inspect': data.inspect_pack(root, verify=True)
+        else: data.load_slice(root, ident, start=T, end=T+H)
+    assert error.value.error_code == ('pending_publication' if marker == '.moex-incomplete.json' else 'pending_operation')
+    assert membership(root) == before
+
+
+@pytest.mark.parametrize('existing', [False, True])
+def test_incomplete_without_manifest_preserves_pending_error(tmp_path, existing):
+    root, _ = published(tmp_path/'pack', source(count=1))
+    (root/'manifest.json').unlink()
+    (root/'.moex-incomplete.json').write_bytes(b'partial')
+    if not existing: (root/'.pack-lock').unlink()
+    before = membership(root)
+    with pytest.raises(PendingError): data.inspect_pack(root)
+    assert membership(root) == before

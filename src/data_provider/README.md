@@ -212,6 +212,11 @@ bool numerics, NaN and pandas missing sentinels refuse. Arrow schema, validity a
 finite present prices are checked before pandas conversion. Physical null is not
 valid NaN. Publication normalizes signed zero; stored negative zero refuses.
 Guarded records retain native values/None and exact int64 volumes, including >2^53.
+Temporal scalars (including NumPy durations and temporal missing values) never
+qualify as numeric fields. Record integer columns validate original integral kinds
+and bounds, then construct int64 directly, including mixed signed/unsigned batches;
+incoming float columns do not regain integer provenance. Invalid scalar kinds or
+unrepresentable prices raise provider domain errors before numeric coercion.
 
 Five-minute and derived signal bars remain observational and keep their original
 columns and release semantics. Only MOEX v4 account preparation projects positive
@@ -351,6 +356,11 @@ publication leaves a complete verifiable generation. Do not retry over that root
 This is process-interruption behavior, not a filesystem-wide power-loss guarantee.
 This fixture API remains absent-root-only. Explicit managed collection and updates
 use the separate MOEX route below; the crypto journal is never used on MOEX packs.
+Ordinary reads check existing pending barriers and incomplete publication before
+creating a missing lock, and check again under the guard. Stable refused roots keep
+their bytes and directory membership. Marker contents confer no recovery authority.
+Supported idle reads may create the lock; historical market headers still refuse
+before that step. This is not a hostile-filesystem race guarantee.
 
 ## Explicit MOEX ISS collection and recovery
 
