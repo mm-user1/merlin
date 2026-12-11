@@ -222,6 +222,10 @@ conversion: a numeric sparse storage dtype does not make a Boolean or temporal
 fill numeric. Null-free numeric sparse/nullable columns remain supported; missing
 scalars refuse as provider errors. Object observation columns and float integer
 columns retain their existing restrictions.
+Integer observation columns are built directly as int64 from those admitted exact
+scalars with the caller index preserved. Mixed signed/unsigned sparse fills and
+storage never pass through a floating intermediate, including counts above 2^53
+and at the int64 maximum.
 
 Five-minute and derived signal bars remain observational and keep their original
 columns and release semantics. Only MOEX v4 account preparation projects positive

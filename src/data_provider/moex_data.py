@@ -73,10 +73,14 @@ def canonical_rows(rows, *, publish=False):
     for name in INTS:
         series = frame[name]
         meta.require(series.dtype.kind in "iu" or (len(series) == 0), f"{name}: exact integers required")
+        values = []
         for value in series:
             meta.require(_numeric(value, Integral), f"{name}: exact integers required")
-            meta.require(0 <= int(value) <= (2**63-1 if name == "volumeContracts" else meta.MAX_STAMP), f"{name}: integer range")
-        frame[name] = series.astype("int64")
+            value = int(value)
+            meta.require(0 <= value <= (2**63-1 if name == "volumeContracts" else meta.MAX_STAMP), f"{name}: integer range")
+            values.append(value)
+        # Retain exact admitted scalars; sparse astype can densify through float.
+        frame[name] = pd.Series(values, index=frame.index, dtype="int64")
     for name in PRICES:
         meta.require(frame[name].dtype.kind in "fiu" or len(frame) == 0, f"{name}: real numeric prices")
         if not isinstance(frame[name].dtype, np.dtype):

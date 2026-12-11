@@ -157,6 +157,10 @@ provider errors, and preserve null-free sparse/nullable numeric readback (includ
 wide integers). Root diagnostics cover absent roots, absent parents and regular
 files without mutation. The eleven applicable T03-9 reviewer cases are maintained;
 the two deferred B14 offset-validation-order probes remain historical evidence.
+Four sparse-volume cases cover signed/unsigned storage and fill combinations,
+checking original scalars, physical Parquet and guarded native readback above 2^53.
+Mixed-sparse controls retain a named nonmonotone caller index, int64-maximum
+acceptance and 2^63 refusal before construction.
 
 `test_moex_data.py` retains the eight applicable provider-review boundaries:
 temporal scalar refusal through publication, exact mixed signed/unsigned record

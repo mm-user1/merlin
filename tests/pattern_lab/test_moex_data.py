@@ -695,3 +695,67 @@ def test_genuine_extension_observation_roundtrip(tmp_path, representation, price
     assert rows == expected
     assert all(type(row[n]) is int for row in rows for n in data.INTS)
     assert all(type(row[n]) is float for row in rows for n in data.PRICES)
+
+
+# Exact physical and guarded round trips promoted from the T03-10 review.
+@pytest.mark.parametrize("stored_dtype,fill", [
+    ("int64", np.int64(1)),
+    ("uint64", np.uint64(1)),
+    ("uint64", np.int64(1)),
+    ("int64", np.uint64(1)),
+], ids=["signed", "unsigned", "unsigned-storage-signed-fill", "signed-storage-unsigned-fill"])
+def test_wide_sparse_contract_volume(tmp_path, stored_dtype, fill):
+    _, pq = data.require_pyarrow()
+    item = source(count=2)
+    wide = 2**53 + 1
+    stored = np.array([1, wide], dtype=stored_dtype)
+    column = pd.arrays.SparseArray(stored, dtype=pd.SparseDtype(stored_dtype, fill))
+    item["rows"]["volumeContracts"] = pd.Series(column)
+    incoming = item["rows"]["volumeContracts"]
+    assert incoming.array.npoints == 1
+    first, second = incoming
+    assert type(first) is type(fill) and type(second) is stored.dtype.type
+    assert [int(first), int(second)] == [1, wide]
+    print("original volumes", repr(first), repr(second), "sparse dtype", incoming.dtype)
+    root, ident = published(tmp_path / "market", item)
+    with data.read_session(root) as session:
+        rows = session.execution_context(ident, start=T, end=T+2*STEP)["rows"]
+        member = root / session.manifest["instruments"][0]["prices"]
+        physical = pq.read_table(member, columns=["volumeContracts"]).column(0).to_pylist()
+    values = [row["volumeContracts"] for row in rows]
+    print("pandas dense dtype", np.asarray(incoming).dtype, "physical Parquet", physical, "guarded readback", values)
+    assert physical == values
+    assert all(type(value) is int for value in values)
+    assert values == [1, wide]
+
+
+@pytest.mark.parametrize('wide,valid', [(2**53+1, True), (2**63-1, True), (2**63, False)])
+def test_mixed_sparse_volume_index_and_bounds(tmp_path, wide, valid):
+    item = source(count=2)
+    frame = item['rows']; frame.index = pd.Index([30, 10], name='input_row')
+    stored = np.array([1, wide], dtype='uint64')
+    column = pd.arrays.SparseArray(stored, dtype=pd.SparseDtype('uint64', np.int64(1)))
+    frame['volumeContracts'] = pd.Series(column, index=frame.index)
+    first, second = frame['volumeContracts']
+    assert column.npoints == 1 and type(first) is np.int64 and type(second) is np.uint64
+    assert [int(first), int(second)] == [1, wide]
+    if not valid:
+        with pytest.raises(DataError, match='integer range'):
+            published(tmp_path/'overflow', item)
+        return
+    canonical = data.canonical_rows(frame)
+    assert canonical.index.equals(frame.index) and canonical.index.name == 'input_row'
+    assert tuple(canonical.columns) == data.COLUMNS
+    for name in data.INTS:
+        assert canonical[name].dtype == np.dtype('int64')
+        assert canonical[name].tolist() == [int(v) for v in frame[name]]
+    assert canonical.volumeContracts.tolist() == [1, wide]
+    root, ident = published(tmp_path/'indexed', item)
+    _, pq = data.require_pyarrow()
+    with data.read_session(root) as session:
+        rows = session.execution_context(ident, start=T, end=T+2*STEP)['rows']
+        member = root/session.manifest['instruments'][0]['prices']
+        physical = pq.read_table(member, columns=['volumeContracts']).column(0).to_pylist()
+    assert rows == canonical.to_dict('records')
+    values = [row['volumeContracts'] for row in rows]
+    assert physical == values == [1, wide] and all(type(v) is int for v in values)
