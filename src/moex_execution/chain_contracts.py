@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import contracts as c
 from .execution import bucket_kind, frame_at, parts_at
-from .schedule import encounters
+from .schedule import encounters, normalized
 from .chain_finance import financial, fraction, schedule
 
 INPUT = 'moex.chain-input.v1'
@@ -166,7 +166,9 @@ def _schedule(frame):
     parts = frame['segments']
     if not parts:
         c.require(not frame['schedule'], 'schedule without segments')
-        return
+        return {},[],{}
+    days = defaultdict(list)
+    required = []
     lo,hi = parts[0]['start'],parts[-1]['end']
     events = defaultdict(list)
     previous = {}
@@ -179,6 +181,12 @@ def _schedule(frame):
             run = None
         elif a != last or run is None:
             run = a
+        pieces = days[day]
+        if pieces and pieces[-1][1] == a and pieces[-1][2] == p['eligible']:
+            a0,_,eligible = pieces[-1]
+            pieces[-1] = a0,b,eligible
+        else:
+            pieces.append((a,b,p['eligible']))
         previous[day] = b,run
         events[a].append((day,run))
         events[b].append((day,False))
@@ -189,14 +197,17 @@ def _schedule(frame):
         events.setdefault(p['start'],[])
     owners = {}
     i = 0
-    for t in sorted(events):
-        if t == hi:
-            break
+    eligible_count = 0
+    points = sorted(events)
+    for t,end in zip(points,points[1:]):
         for day,run in events[t]:
             if run is False:
-                del owners[day]
+                eligible_count -= owners.pop(day) is not None
             else:
                 owners[day] = run
+                eligible_count += run is not None
+        if len(owners)>1 and eligible_count:
+            required.append((t,end))
         if t >= parts[i]['end']:
             i += 1
         p = parts[i]
@@ -212,6 +223,7 @@ def _schedule(frame):
             valid = p['state'] == state and anchor is None
         c.require(valid and p['eligible'] == (run is not None) and p['tradingDate'] == day,
                   'schedule and segment ownership')
+    return days,required,anchors
 
 
 def _intersect(parts,starts,a,b):
@@ -219,16 +231,220 @@ def _intersect(parts,starts,a,b):
     return parts[i:bisect_left(starts,b)] if parts and a < parts[-1]['end'] else []
 
 
-def _retained(m,begin,stop,trade_end):
+def _static_prices(m,trade_end):
+    """Union of actual price evidence. Schedule-only tails convey no prices."""
+    if m['readEnd'] is None:
+        return ([],[]),([],[])
+    lo,hi = m['readStart'],min(trade_end,m['readEnd'])
+    intervals = sorted((max(lo,p['start']),min(hi,p['end']),p['state']=='covered')
+                       for f in m['frames'] for p in f['segments']
+                       if p['eligible'] and p['start'] < hi and lo < p['end'])
+    merged = []
+    for a,b,ok in intervals:
+        if merged and a <= merged[-1][1]:
+            x,y,prior = merged[-1]
+            c.require(a == y or prior == ok,'inconsistent static coverage')
+            if prior == ok:
+                merged[-1] = x,max(y,b),ok
+                continue
+        merged.append((a,b,ok))
+    return tuple(([x for x,y,k in merged if k==ok],[y for x,y,k in merged if k==ok]) for ok in (False,True))
+
+
+def _ambiguous_status(required,prices,a,b):
+    # A proven missing piece outranks every reference issue.
+    (missing,ends),(covered,stops) = prices
+    unknown = False
+    for i in range(max(0,bisect_left(required,(a,))-1),len(required)):
+        x,y = required[i]
+        if x >= b:
+            break
+        if y <= a:
+            continue
+        x,y = max(x,a),min(y,b)
+        if bisect_right(ends,x) < bisect_left(missing,y):
+            return ('coverage_unavailable',)
+        j = bisect_right(covered,x)-1
+        unknown |= j < 0 or stops[j] < y
+    if unknown:
+        return ('calendar_reference_unavailable','coverage_unavailable')
+    return ('calendar_reference_unavailable',)
+
+
+def _daily_definition(target,pieces,limit):
+    """Compare maximal eligible runs and retain ownership through closed gaps."""
+    a,b = target['start'],min(target['end'],limit)
+    # Only the last aligned constituent can cross the trade cutoff.
+    actual = [(x,y) for x,y,on in pieces if on]
+    if len(actual) != len(target['spans']):
+        return False
+    expected = [(p['start'],min(p['end'],limit)) for p in target['spans']]
+    return (expected == actual and
+            sum(min(b,y)-max(a,x) for x,y,_ in pieces if x < b and a < y) == b-a)
+
+
+def _intraday_definition(target,days,anchors,lo,limit):
+    # An entirely ambiguous left-clipped run can hide its true anchor.
+    day = target['tradingDate']
+    a,b = target['start'],min(target['end'],limit)
+    ref = target['spans'][0]['blockStart']
+    pieces = days.get(day,())
+    i = bisect_left(pieces,(b,))-1
+    if i < 0:
+        return False
+    x,y,on = pieces[i]
+    if not on or x > a or y < b:
+        return False
+    if x == lo and day not in anchors and ref <= lo:
+        return None
+    return (anchors.get(day,x) if x == lo else x) == ref
+
+
+def _supported(target,parts,starts):
+    # The definition check already established continuous date membership.
+    return all(p['state']=='covered' and p['tradingDate']==target['tradingDate']
+               and p['blockStart']==s['blockStart']
+               for s in target['spans'] for p in _intersect(parts,starts,s['start'],s['end']))
+
+
+def _targets(m,starts,views,begin,stop,limit):
+    """Account for each required view once by range-adding supported starts."""
+    targets = m['targets']
+    if not targets:
+        return
+    frames = m['frames']
+    clocks = [f['knownAt'] for f in frames]
     rows = m['rows']
     stamps = [r['time'] for r in rows]
+    daily = targets[0]['timeframeMinutes']==1440
+    # A target is live from its release view up to the claimed withdrawal.
+    # Check release and withdrawal directly. Sum support over the intervening
+    # views with two prefix queries, including pre-start releases still live.
+    queries = defaultdict(list)
+    counts = defaultdict(int)
+    for target in targets:
+        first = bisect_right(clocks,target['availableAt'])-1
+        frame = frames[first] if first >= 0 else None
+        seen = False
+        day = target['tradingDate']
+        for span in target['spans']:
+            a,b,anchor = span['start'],span['end'],span['blockStart']
+            if target['timeframeMinutes'] in (60,120,240):
+                c.require((a-anchor)%(target['timeframeMinutes']*60000)==0,'target membership alignment')
+            right = min(b,limit)
+            if frame and a < right:
+                parts = _intersect(frame['segments'],starts[first],a,right)
+                c.require(parts and parts[0]['start'] <= a and right <= parts[-1]['end'] and
+                          all(p['state']=='covered' and p['eligible'] and p['tradingDate']==day
+                              and p['blockStart']==anchor for p in parts),'target membership at release')
+            for j in range(bisect_left(stamps,a),bisect_left(stamps,b)):
+                seen = True
+                c.require(rows[j]['tradingDate']==day and rows[j]['blockStart']==anchor
+                          and (not frame or frame['dispositions'][j]['status']=='usable'),'target membership row')
+        c.require(seen or target['start'] < begin or target['end'] > stop,'missing retained target observation')
+        if daily:
+            c.require(all(p['blockStart']==p['start'] for p in target['spans']),
+                      'daily membership or anchor')
+            if frame:
+                c.require(_daily_definition(target,views[first][0].get(day,()),limit),'daily membership')
+        loss = target['contradiction']
+        last = bisect_left(clocks,loss['knownAt']) if loss else len(frames)
+        left = max(0,first)
+        if last > left:
+            queries[left].append((target,-1))
+            queries[last].append((target,1))
+            counts[target['id']] = left-last
+        if not loss or loss['knownAt'] < clocks[0]:
+            continue
+        complete = target['end'] <= limit
+        exact = target['timeframeMinutes']==5 and complete
+        support_loss = loss['reason']=='constituentsUnsupported'
+        if last == len(frames) or clocks[last] != loss['knownAt']:
+            c.require(not exact and not (complete and support_loss),'target contradiction clock')
+            continue
+        parts = frames[last]['segments']
+        days,anchors = views[last]
+        if daily:
+            defined = _daily_definition(target,days.get(day,()),limit)
+        else:
+            defined = _intraday_definition(target,days,anchors,parts[0]['start'] if parts else None,limit)
+        if defined is False:
+            c.require(loss['reason']=='definitionChanged','target contradiction definition')
+        elif complete and (exact or support_loss):
+            c.require(not _supported(target,parts,starts[last]) and (not exact or defined is None or support_loss),
+                      'target contradiction support')
+
+    _count_views(m,limit,starts,views,queries,counts)
+
+
+def _count_views(m,limit,starts,views,queries,counts):
+    # Fenwick difference counters per date/block. Whole views of thousands
+    # of warm targets take one update per covered run, even without price rows.
+    frames,targets = m['frames'],m['targets']
+    minutes = targets[0]['timeframeMinutes']
+    by_owner = defaultdict(list)
+    by_day = {}
+    for t in targets:
+        day = t['tradingDate']
+        if minutes == 1440:
+            c.require(day not in by_day,'duplicate daily membership')
+            by_day[day] = t
+        else:
+            by_owner[day,t['spans'][0]['blockStart']].append(t['start'])
+    for values in by_owner.values():
+        values.sort()
+    counters = {key:[0]*(len(values)+1) for key,values in by_owner.items()}
+    daily_counts = defaultdict(int)
+    for i in range(len(frames)+1):
+        for target,sign in queries[i]:
+            day = target['tradingDate']
+            if by_day:
+                total = daily_counts[day]
+            else:
+                key = day,target['spans'][0]['blockStart']
+                j = bisect_left(by_owner[key],target['start'])+1
+                total = 0
+                while j:
+                    total += counters[key][j]
+                    j -= j & -j
+            counts[target['id']] += sign*total
+        if i == len(frames):
+            break
+        parts = frames[i]['segments']
+        if by_day:
+            for day,pieces in views[i][0].items():
+                t = by_day.get(day)
+                if t and _daily_definition(t,pieces,limit) and _supported(t,parts,starts[i]):
+                    daily_counts[day] += 1
+            continue
+        step = minutes*60000
+        for p in normalized(parts):
+            key = p['tradingDate'],p['blockStart']
+            if p['state']!='covered' or key not in by_owner:
+                continue
+            values = by_owner[key]
+            left = bisect_left(values,p['start'])
+            right = bisect_left(values,limit) if p['end'] >= limit else bisect_right(values,p['end']-step)
+            if left < right:
+                tree = counters[key]
+                for j,delta in ((left+1,1),(right+1,-1)):
+                    while j < len(tree):
+                        tree[j] += delta
+                        j += j & -j
+    c.require(not any(counts.values()),'target contradiction missing or delayed')
+
+
+def _retained(m,begin,stop,trade_end):
+    rows = m['rows']
+    prices = _static_prices(m,trade_end)
     c.require(all(r['blockStart'] < r['end'] for r in rows),'row block after bucket')
-    by_frame = {}
+    by_frame,views = [],[]
     for frame in m['frames']:
-        _schedule(frame)
+        days,required,anchors = _schedule(frame)
+        views.append((days,anchors))
         parts = frame['segments']
         starts = [p['start'] for p in parts]
-        by_frame[frame['knownAt']] = starts
+        by_frame.append(starts)
         for row,d in zip(rows,frame['dispositions']):
             a,b = row['time'],row['end']
             spans = _intersect(parts,starts,a,b)
@@ -236,34 +452,112 @@ def _retained(m,begin,stop,trade_end):
                     any(p['state'] in ('unknown','partialTail','mixedUnresolved') for p in spans)):
                 allowed = ('coverage_unavailable',)
             elif any(p['state']=='ambiguous' for p in spans):
-                # The provider's private coverage flag is omitted for ambiguous parts.
-                allowed = ('calendar_reference_unavailable','coverage_unavailable')
+                allowed = _ambiguous_status(required,prices,a,b)
             else:
                 matches = [p for p in spans if p['eligible'] and p['tradingDate']==row['tradingDate']
                            and p['blockStart']==row['blockStart']]
                 allowed = ('calendar_reference_unavailable',) if not matches else (
                     'usable' if len(matches)==len(spans) else 'eligibilityBoundary',)
             c.require(d['status'] in allowed,'row disposition inconsistent with ownership')
-    for target in m['targets']:
-        frame = frame_at(m,target['availableAt'])
-        seen = False
-        for span in target['spans']:
-            a,b,anchor = span['start'],span['end'],span['blockStart']
-            if target['timeframeMinutes'] in (60,120,240):
-                c.require((a-anchor)%(target['timeframeMinutes']*60000)==0,'target membership alignment')
-            # A rounded read can release a retired target whose last
-            # constituent extends past the retained calendar.
-            right = min(b,trade_end)
-            if frame and a < right:
-                parts = _intersect(frame['segments'],by_frame[frame['knownAt']],a,right)
-                c.require(parts and parts[0]['start'] <= a and right <= parts[-1]['end'] and
-                          all(p['state']=='covered' and p['eligible'] and p['tradingDate']==target['tradingDate']
-                              and p['blockStart']==anchor for p in parts),'target membership at release')
-            for j in range(bisect_left(stamps,a),bisect_left(stamps,b)):
-                seen = True
-                c.require(rows[j]['tradingDate']==target['tradingDate'] and rows[j]['blockStart']==anchor
-                          and (not frame or frame['dispositions'][j]['status']=='usable'),'target membership row')
-        c.require(seen or target['start'] < begin or target['end'] > stop,'missing retained target observation')
+    _targets(m,by_frame,views,begin,stop,trade_end)
+
+
+def _date_window(frame,x,y,point):
+    # Find the maximal interval containing point with a constant owner set.
+    # An incidental split of one date cannot shorten this window.
+    left,right = x,y
+    ends = {}
+    for p in sorted(frame['schedule'],key=lambda p:p['start']):
+        day,a,b = p['tradingDate'],p['start'],p['end']
+        if ends.get(day) != a:
+            for t in (ends.get(day,x),a):
+                if t <= point:
+                    left = max(left,t)
+                else:
+                    right = min(right,t)
+        ends[day] = b
+    for t in ends.values():
+        if t <= point:
+            left = max(left,t)
+        else:
+            right = min(right,t)
+    return left,right
+
+
+def _selected_windows(frame,kind,x,y,row):
+    """Select the same decisive local fact as the guard, ignoring text splits."""
+    parts = normalized(parts_at(frame,x,y))
+    if kind == 'unknown':
+        point = x if not parts or parts[0]['start'] > x else parts[-1]['end']
+        return 'hole',[(point,point+1)]
+    if kind == 'unsupported':
+        bad = next((p for p in parts if p['state'] not in ('covered','closed')),None)
+        if bad:
+            if bad['eligible']:
+                return 'static',[]
+            point = max(x,bad['start'])
+            if bad['state']=='ambiguous':
+                return 'dates',[_date_window(frame,x,y,point)]
+            return 'hole',[(point,point+1)]
+        selected = [next(p for p in parts if p['eligible']==flag) for flag in (False,True)]
+        dimension = 'eligibility'
+    elif kind == 'mixed':
+        selected = parts[:2]
+        dimension = 'eligibility' if selected[0]['tradingDate']!=selected[1]['tradingDate'] else 'reference'
+    else:
+        selected = parts[:1]
+        dimension = 'dates' if row and row['tradingDate']!=parts[0]['tradingDate'] else 'reference'
+    windows = []
+    for p in selected:
+        a,b = max(x,p['start']),min(y,p['end'])
+        if dimension=='eligibility':
+            for other in parts:
+                if other['start']==b and other['tradingDate']==p['tradingDate'] and other['eligible']==p['eligible']:
+                    b = min(y,other['end'])
+        windows.append((a,b))
+    return dimension,windows
+
+
+def _local_fact(frame,dimension,a,b):
+    if dimension in ('dates','hole'):
+        # The selected date set holds throughout iff exactly these dates
+        # own the entire window. A partial overlap breaks the episode.
+        lengths = defaultdict(int)
+        for p in frame['schedule']:
+            size = min(b,p['end'])-max(a,p['start'])
+            if size > 0:
+                lengths[p['tradingDate']] += size
+        return lengths
+    parts = parts_at(frame,a,b)
+    if not parts or parts[0]['start'] > a or parts[-1]['end'] < b:
+        return None
+    return {(p['tradingDate'],p['eligible'],p['blockStart'] if dimension=='reference' else None)
+            for p in parts}
+
+
+def _publication(m,issue,known):
+    frame,_,_,kind,x,y,row = issue
+    dimension,windows = _selected_windows(frame,kind,x,y,row)
+    if dimension=='static' or m['assurance']['calendarMode']=='reconstructedZeroLatency':
+        c.require(known is None,'calendar witness without publication')
+        return
+    def signature(view):
+        return [_local_fact(view,dimension,a,b) for a,b in windows]
+
+    fact = signature(frame)
+    first = frame['knownAt']
+    for prior in reversed(m['frames']):
+        if prior['knownAt'] >= first:
+            continue
+        if signature(prior) != fact:
+            # Even with an observed withdrawal, a higher-priority hidden
+            # date/scope can become the winning explanation up to detection.
+            c.require(known is not None and (first <= known if dimension=='hole' else first == known),
+                      'calendar witness episode')
+            return
+        first = prior['knownAt']
+    if dimension!='hole':
+        c.require(known is not None and known <= first,'calendar witness prehistory')
 
 
 def admit(doc):
@@ -338,18 +632,6 @@ def admit(doc):
                 if span['eligible']:
                     c.require(span['tradingDate'] is not None and span['blockStart'] is not None and
                               span['blockStart'] <= span['start'], 'eligible span ownership')
-        _retained(m,a,b,s['lastTradeEnd'])
-        issue = first_gap(m,a,b)
-        c.require(bool(issue) == bool(loss), 'calendar witness presence')
-        if issue:
-            frame,clock,bucket,kind,x,y,_ = issue
-            known = loss['knownAt']
-            c.require((bucket,kind) == (loss['bucket'],loss['reason']) and
-                      (known is None or known <= clock), 'calendar witness timing')
-            if kind == 'unsupported':
-                bad = next((p for p in parts_at(frame,x,y) if p['state'] not in ('covered','closed')),None)
-                if bad and bad['eligible']:
-                    c.require(known is None, 'static coverage has no publication')
         ts = m['targets']
         for item in [*m['rows'],*ts]:
             day = item['tradingDate']
@@ -366,6 +648,17 @@ def admit(doc):
                           'intraday target duration')
         c.require(ts == sorted(ts,key=release_key) and all(t['timeframeMinutes'] == doc['timeframeMinutes']
                   and right and t['end'] <= right for t in ts), 'target scope/order')
+        spans = sorted((p['start'],p['end']) for t in ts for p in t['spans'])
+        c.require(all(u[1] <= v[0] for u,v in zip(spans,spans[1:])),'target membership overlap')
+        _retained(m,a,b,s['lastTradeEnd'])
+        issue = first_gap(m,a,b)
+        c.require(bool(issue) == bool(loss), 'calendar witness presence')
+        if issue:
+            _,clock,bucket,kind,_,_,_ = issue
+            known = loss['knownAt']
+            c.require((bucket,kind) == (loss['bucket'],loss['reason']) and
+                      (known is None or known <= clock), 'calendar witness timing')
+            _publication(m,issue,known)
         if m['support'] == 'missingWarmup':
             c.require(not ds and not ts and not specs, 'absent seed')
         ready, needed, _, _ = prefix(ts,specs,ds,active,start,b)

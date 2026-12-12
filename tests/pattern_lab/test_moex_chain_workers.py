@@ -103,3 +103,37 @@ def test_f34_mixed_jobs(tmp_path):
     assert sorted(r['unavailable'][-1]['detectedAt'] for r in bad if r['unresolvedExposure'])==sorted(
         [T+2*S+d for d in (1,120000,600000)]*2)
     assert [r['states'][-1]['balance'] for r in bad if r['claims']]==[11000]
+
+
+def test_h123_mixed_jobs(tmp_path):
+    from ._moex_chain import break_case,phase,revisions,T,S,M
+    jobs = [AccountJob(leading_zero_account(tmp_path/'v4'))]
+    for mode in ('halt','whole','sale','endpoint'):
+        p = Case(2) if mode=='halt' else break_case(20)
+        p.rules[0]['expiry']['fixed'] = 275
+        if mode=='halt':
+            p.ds.pop()
+            p.slots[1]['restrictions'] = [dict(start=T+2*S,end=T+11*M,knownAt=T+2*S,reason='halt',sourceRefs=['local'])]
+        elif mode=='whole':
+            p.request['end'] = T+3*S
+            p.items[1] = revisions(p.items[1],[(T,True,[phase(T,T+3*S),phase(T+3*S,T+1455*M,False),
+                                              phase(T+1455*M,T+2880*M)])])
+        else:
+            p.request['end'] = T+1460*M
+            p.slots[0]['snapshotAt'] = p.slots[1]['eligibleAt'] = p.x[0]['completionAt'] = T+1450*M
+            p.rules[0]['maxMarkAgeMs'] = p.ds[0]['maxHoldingMs'] = 2*86400000
+            p.rules[0]['ordinary']['fixed'] = 47
+            p.notice('roster',T+6*M,T+6*M)
+            p.bundle['amendments'][0]['seriesId'] = p.slots[1]['seriesId']
+            if mode=='endpoint':
+                p.rows.pop(2)
+            p.items[1] = revisions(p.items[1],[(T,True,[phase(T,T+1455*M,False),phase(T+1455*M,T+2880*M)])])
+        jobs.append(ChainAccountJob(p.prepare(tmp_path/mode)))
+    direct = run_jobs(jobs,workers=1)
+    assert bounded_json(direct)==bounded_json(run_jobs(iter(jobs),workers=2))
+    assert [r['inputId'] for r in direct]==sorted(j.prepared.document()['inputId'] for j in jobs)
+    by_id = {r['inputId']:r for r in direct}
+    halt,whole,sale,endpoint = [by_id[j.prepared.document()['inputId']] for j in jobs[1:]]
+    assert halt['states'][-1]['balance']==whole['finalEquity']==10725 and whole['completed']
+    assert halt['finalEquity'] is None and sale['diagnostic']['balance']==9953
+    assert sale['supportedThrough']==T+1450*M and endpoint['supportedThrough']==T+6*M

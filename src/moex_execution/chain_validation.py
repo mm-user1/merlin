@@ -104,14 +104,14 @@ def _fold(doc,result):
         log.state(sample(t,phase+'AfterFee',f['seriesId'],active_rule,cash,mark=level,source=source))
         held,forced = None,False
 
-    def check_breaks(breaks,phase):
-        return all(log.use(key,'roster',t,phase) for _,participants in breaks for key in participants)
-
     def misses(breaks,phase):
-        for duty,_ in breaks:
+        for duty,participants in breaks:
             key = calendar.duty_id(t,duty)
             if key not in incurred:
+                if not all(log.use(key,'roster',t,phase) for key in participants):
+                    return
                 incurred.add(key)
+                duty = log.published_duty(duty,t,phase)
                 reason = 'lateKnownBreakNoOpportunity' if duty['flatten'] != t else 'missedLongBreakFlatten'
                 log.add('policyFailures',dict(duty,seriesId=held['instrumentId'],reason=reason,time=t,phase=phase))
 
@@ -155,8 +155,8 @@ def _fold(doc,result):
                 cancel('support','retired')
             retiring = calendar.retiring.get(t)
             if retiring and held and t < calendar.end:
-                pending,_ = calendar.geometry(t)
-                if pending and check_breaks(pending,'support'):
+                pending = calendar.retiring_duties(t)
+                if pending:
                     forced = True
                     misses(pending,'support')
             if retiring and not log.lost:
@@ -230,6 +230,8 @@ def _fold(doc,result):
         if not log.lost and w.begin <= t and sid not in opened:
             opened[sid] = log.add('activations',dict(seriesId=sid,activatedAt=w.begin,
                                       retiredAt=None,firstOpenAt=None,firstReadyAt=None))
+        if log.restricted(w,t):
+            continue
         fact,row,issue = w.market(t)
         if issue:
             log.loss(t,'incoming',sid,**issue)
@@ -244,7 +246,7 @@ def _fold(doc,result):
                 current['firstReadyAt'] = w.first
         breaks,edge = calendar.geometry(t)
         reopen = max(reopen,edge)
-        if not check_breaks(breaks,'incoming'):
+        if breaks and not all(log.use(key,'roster',t,'incoming') for key in breaks[0][1]):
             continue
         if held:
             old = active_rule
@@ -262,6 +264,8 @@ def _fold(doc,result):
                 forced = True
                 if not row:
                     misses(breaks,'incoming')
+                    if log.lost:
+                        continue
         if intent:
             due = w.deadline(intent,t)
             if log.failed or breaks:

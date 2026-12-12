@@ -1,5 +1,7 @@
 """Closed wire records, cumulative sample statistics and dependency witnesses."""
+from bisect import bisect_right
 from itertools import chain
+from operator import itemgetter
 from fractions import Fraction
 
 from . import contracts as c
@@ -146,12 +148,30 @@ class Records:
                               f['knownAt'],affected='incoming')
                     break
         for w,r in tl.restrictions[t]:
-            if self.lost and not self.proving() and not any(
-                    f['seriesId'] == w.sid and f['start'] < r['end'] and r['start'] < f['end']
-                    for f in chain(self.arrays['coverage'],self.proof)):
-                continue
-            self.loss(t,'support',w.sid,'unsupportedExecution:'+r['reason'],
-                      max(w.begin,r['start']),min(w.stop,r['end']),r['knownAt'],affected='incoming')
+            a,b = max(w.begin,r['start']),min(w.stop,r['end'])
+            for facts in (self.arrays['coverage'],self.proof):
+                i = bisect_right(facts,a,key=itemgetter('end'))
+                if i < len(facts) and facts[i]['start'] < b and facts[i]['seriesId'] == w.sid:
+                    self.loss(t,'support',w.sid,'unsupportedExecution:'+r['reason'],a,b,r['knownAt'],affected='incoming')
+                    break
+
+    def restricted(self,w,t):
+        blocked = False
+        for owner,r in self.timeline.incoming_restrictions[t]:
+            if owner is w:
+                self.loss(t,'incoming',w.sid,'unsupportedExecution:'+r['reason'],t,min(w.stop,r['end']),r['knownAt'])
+                blocked = True
+        return blocked
+
+    def published_duty(self,duty,t,phase):
+        # A miss can stand without an endpoint. Only an assertion of the
+        # complete endpoint consumes its additional roster dependencies.
+        owners = self.timeline.endpoint_owners(t,duty)
+        if any(self.timeline.amendments.get((sid,'roster'),c.MAX_STAMP+1) <= t for sid in owners):
+            return dict(duty,reopen=None)
+        for sid in owners:
+            self.use(sid,'roster',t,phase)
+        return duty
 
     def finish(self, q, pending_claim, balance):
         doc, arrays = self.doc,self.arrays

@@ -388,3 +388,112 @@ def test_f12346_fixed_pair(tmp_path,monkeypatch,fault):
     assert validate_chain(prepared,decode(*encode(result)))
     with pytest.raises(AccountError,match='required fill' if fault=='exit' else 'replay'):
         validate_chain(prepared,decode(*encode(alt)))
+
+
+def test_h4_anchor_history(tmp_path):
+    from ._moex_chain import phase,revisions
+    frames = []
+    for hidden in (False,True):
+        p = _hour('sparse')
+        full = [phase(T,T+65*M)]
+        changes = [(T,True,full)]
+        if hidden:
+            changes.extend([(T+61*M,False,full),(T+62*M,True,full)])
+        changes.append((T+63*M,True,[phase(T,T+65*M,False)]))
+        p.items[0] = revisions(p.items[0],changes)
+        if hidden:
+            p.items[0]['context']['calendar']['dates'][0]['revisions'][1]['dateScope'] = None
+        prepared = p.prepare(tmp_path/str(hidden))
+        doc = PreparedChain(prepared.raw).document()
+        m = doc['slices'][0]
+        frames.append(m['frames'])
+        loss = m['targets'][0]['contradiction']
+        assert loss['knownAt']==T+(61 if hidden else 63)*M and loss['reason']=='definitionChanged'
+        loss['reason'] = 'constituentsUnsupported'
+        doc['inputId'] = digest(economic(doc))
+        with pytest.raises(AccountError,match='target contradiction'):
+            PreparedChain(bounded_json(doc))
+    assert frames[0]==frames[1]
+
+
+@pytest.mark.parametrize('bad',['earned10','earned20','whole','oneSale4','oneSale6','falseReopen','recordedUse'])
+def test_h123_fixed_pair(tmp_path,monkeypatch,bad):
+    from ._moex_chain import phase,revisions
+    from moex_execution import execute_chain,chain_execution
+    if bad.startswith('earned'):
+        p = Case(2)
+        p.ds.pop()
+        p.rules[0]['expiry']['fixed'] = 275
+        p.x[0]['completionAt'] = T+int(bad[6:])*M
+        halt = dict(start=T+2*S,end=T+11*M,knownAt=T+2*S,reason='halt',sourceRefs=['local'])
+        p.slots[1]['restrictions'] = [halt]
+        prepared = p.prepare(tmp_path)
+        r = execute_chain(prepared)
+        assert r['trades'][0]['net']==725 and r['unavailable'][0]['detectedPhase']=='incoming'
+        p.slots[1]['restrictions'] = []
+        p.slots[0]['restrictions'] = [dict(halt,start=T+6*M)]
+        alt = execute_chain(p.prepare(tmp_path))
+        assert not alt['claims'] and alt['unresolvedExposure']==1
+    elif bad=='whole':
+        p = break_case(20)
+        p.request['end'] = T+3*S
+        p.rules[0]['expiry']['fixed'] = 275
+        def build(edge,name):
+            hours = [phase(T,T+edge*M),phase(T+edge*M,T+1455*M,False),phase(T+1455*M,T+2880*M)]
+            p.items[1] = revisions(p.items[1],[(T,True,hours)])
+            return p.prepare(tmp_path/name)
+        prepared = build(15,'whole')
+        r = execute_chain(prepared)
+        assert r['completed'] and r['trades'][0]['reasons']==['expiry']
+        p.rows.pop(2)
+        alt = execute_chain(build(10,'miss'))
+        assert alt['policyFailures'] and alt['claims'][0]['reasons']==['longBreak','expiry']
+    else:
+        p = break_case(20)
+        p.request['end'] = T+1460*M
+        p.slots[0]['snapshotAt'] = p.slots[1]['eligibleAt'] = T+1450*M
+        p.x[0].update(usableAt=T+1450*M,completionAt=T+1450*M)
+        p.rules[0]['maxMarkAgeMs'] = p.ds[0]['maxHoldingMs'] = 2*86400000
+        p.rules[0]['expiry']['fixed'] = 275
+        p.rules[0]['ordinary']['fixed'] = 47
+        at = T+(4 if bad in ('oneSale4','falseReopen') else 6)*M
+        p.notice('roster',at,at)
+        p.bundle['amendments'][0]['seriesId'] = p.slots[1]['seriesId']
+        last = T+3000*M
+        p.slots[1].update(lastTradeEnd=last,snapshotAt=last)
+        ctx = p.items[1]['context']
+        ctx['coverage'][0]['end'] = ctx['assurance']['requestEnd'] = last
+        ctx['calendar']['dates'][0]['revisions'][0]['dateScope']['end'] = last
+        if bad.startswith('oneSale'):
+            hours = [phase(T,T+1451*M),phase(T+1451*M,T+2891*M,False),phase(T+2891*M,last)]
+        else:
+            p.rows.pop(2)
+            hours = [phase(T,T+1455*M,False),phase(T+1455*M,last)]
+        p.items[1] = revisions(p.items[1],[(T,True,hours)])
+        prepared = p.prepare(tmp_path)
+        r = execute_chain(prepared)
+        alt = deepcopy(r)
+        if bad.startswith('oneSale'):
+            assert r['diagnostic']['balance']==9953 and r['trades'][0]['exitTime']==T+S
+            assert r['unavailable'][0]['detectedAt']==T+1450*M and r['trades'][0]['fees']==47
+            p.slots[0]['snapshotAt'] = p.slots[1]['eligibleAt'] = T+1449*M
+            p.items[1] = revisions(p.items[1],[(T,True,[phase(T,T+1455*M,False),phase(T+1455*M,last)])])
+            alt = execute_chain(p.prepare(tmp_path/'other'))
+            if bad=='oneSale4':
+                assert not alt['trades'] and alt['unresolvedExposure']==1
+            else:
+                assert alt['trades']==r['trades'] and alt['unavailable'][0]['detectedAt']==at
+        elif bad=='falseReopen':
+            assert r['policyFailures'][0]['reopen'] is None
+            alt['policyFailures'][0]['reopen'] = T+1455*M
+        else:
+            assert r['unavailable'][0]['start']==T+S and not r['claims']
+            alt['unavailable'][0].update(start=at,end=at,affectedPhase='support')
+    alt.update(inputId=r['inputId'],bundleId=r['bundleId'])
+    alt.pop('resultId')
+    alt['resultId'] = digest(alt)
+    assert r!=alt and decode(*encode(alt))==alt
+    monkeypatch.setattr(chain_execution._Account,'run',lambda self:pytest.fail('executor called'))
+    assert validate_chain(prepared,decode(*encode(r)))
+    with pytest.raises(AccountError,match='required fill|replay'):
+        validate_chain(prepared,decode(*encode(alt)))

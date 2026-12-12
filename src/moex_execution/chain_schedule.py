@@ -55,17 +55,26 @@ def duty_spans(windows, time):
         elif p['state'] == 'closed':
             a = p['start']
             participants.add(p['seriesId'])
+            extension = set()
             while i+1 < len(spans) and spans[i+1]['state'] == 'closed' and spans[i+1]['start'] == p['end']:
                 essential = p['end']-a < c.DAY
                 i += 1
                 p = spans[i]
                 if essential:
                     participants.add(p['seriesId'])
+                else:
+                    extension.add(p['seriesId'])
             edge = p['end']
             if edge-a >= c.DAY:
                 after = spans[i+1] if i+1 < len(spans) else None
                 reopen = edge if after and after['start'] == edge and scheduled_eligible(after) else None
-                result.append((dict(flatten=opening,start=a,reopen=reopen),tuple(sorted(participants)),edge))
+                if reopen is not None:
+                    extension.add(after['seriesId'])
+                result.append((dict(flatten=opening,start=a,reopen=reopen),tuple(sorted(participants)),
+                               edge,tuple(sorted(extension)) if reopen is not None else ()))
+            # Even an optional extension lies on the path to a subsequent
+            # distinct closure if there is no intervening whole opening.
+            participants.update(extension)
         else:
             opening = None
             participants.clear()
@@ -156,6 +165,7 @@ class Timeline:
         self.revisions = defaultdict(list)
         self.discovered = defaultdict(list)
         self.restrictions = defaultdict(list)
+        self.incoming_restrictions = defaultdict(list)
         self.amendments = {}
         self.challenges = defaultdict(list)
         self.expiries = {x['seriesId']:x for x in doc['expiries']}
@@ -163,6 +173,7 @@ class Timeline:
         self.retiring = {}
         self.breaks = {}
         self.duty_ids = {}
+        self.endpoints = {}
         self.boundary = None
         slots = doc['slots']
         if len(slots) > 1 and slots[0]['snapshotAt'] == start and slots[1]['eligibleAt'] < start:
@@ -197,8 +208,12 @@ class Timeline:
             for r in w.rows.values():
                 times.update((r['time'],r['end']))
             for x in w.data['restrictions']:
-                t = max(x['start'],w.begin,x['knownAt'])
-                self.restrictions[t].append((w,x))
+                begin = max(x['start'],w.begin)
+                t = max(begin,x['knownAt'])
+                if t == begin:
+                    self.incoming_restrictions[t].append((w,x))
+                else:
+                    self.restrictions[t].append((w,x))
                 times.add(t)
             for x in w.targets:
                 if x['contradiction']:
@@ -224,7 +239,7 @@ class Timeline:
             duties = []
             view = duty_spans(self.windows.values(),t)
             i = 0
-            for duty,owners,edge in view:
+            for duty,owners,edge,endpoint in view:
                 while i < len(previous) and previous[i][2] <= duty['start']:
                     i += 1
                 key = (t,len(duties))
@@ -235,6 +250,8 @@ class Timeline:
                         key = self.duty_ids[prior_view,old['start']]
                     i += 1
                 self.duty_ids[t,duty['start']] = key
+                self.endpoints[t,duty['start']] = endpoint
+                size += len(endpoint)
                 duties.append((duty,owners))
             previous,prior_view = view,t
             size += sum(1+len(ids) for _,ids in duties)
@@ -250,6 +267,14 @@ class Timeline:
 
     def duty_id(self,t,duty):
         return self.duty_ids[self.changes[bisect_right(self.changes,t)-1],duty['start']]
+
+    def endpoint_owners(self,t,duty):
+        return self.endpoints[self.changes[bisect_right(self.changes,t)-1],duty['start']]
+
+    def retiring_duties(self,t):
+        active,_ = self.geometry(t)
+        retiring = self.retiring[t]
+        return [(d,ids) for d,ids in active if d['flatten'] is not None and self.owner(d['flatten']) is retiring]
 
     def geometry(self,t):
         duties = self.breaks[self.changes[bisect_right(self.changes,t)-1]]

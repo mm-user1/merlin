@@ -141,6 +141,22 @@ Resolve newly binding missed duties on a survivor before snapshot. Match
 overlapping closures once across successive views without a new whole
 opportunity. Keep the original bounds of each incurred miss.
 
+| Phase | Evidence consumed |
+| --- | --- |
+| Outgoing and support | Finish elapsed work. A restriction overlapping time already used by that owner challenges the full owner-clipped interval once. Include private hold time even after discharge. |
+| Retirement | Only an opening owned by the retiring contract can incur its miss. A scheduled whole successor opening displaces it even without a print. |
+| Snapshot and settlement | Freeze one earned claim and process due price and completion independently. A later support loss leaves that claim payable. |
+| Activation and incoming | Before end, check the incoming owner and any newly applicable restriction before using its market. During a private hold this ends at discharge or the first failed proof. |
+
+The first sufficient break establishes the embargo and common exit. Check
+it even when idle or another exit reason is due. Prove each owed miss
+separately in closure order. An incurred miss publishes a reopening only
+if the extension and the adjoining eligible owner are known and sound.
+Publishing uses their rosters immediately. A sale or cancellation alone
+does not. A later challenge points back to the earliest use. The long
+handover controls use maxMarkAgeMs of 172800000 to isolate these effects
+from stale carry.
+
 Complete each outgoing bucket under its outgoing rule first. At a continuing
 opening install the new mark and rule together. At snapshot, surviving signed
 quantity becomes one claim with the snapshot rule's frozen collateral and age
@@ -176,6 +192,19 @@ multi-year throughput or an IPC memory ceiling.
 Restoration checks schedule ownership, row dispositions and releases
 against retained facts. A fully retained target requires at least one
 usable observation across its spans. A clipped target can have none.
+Check the publishing date across daily gaps and all its eligible runs.
+A visible withdrawal bounds the first contradiction even after restoration.
+Fully visible five-minute releases have an exact first loss or none.
+Other views can resolve static price coverage under an overlap, without
+changing the calendar as known at a past action.
+
+For a calendar loss, compare only its decisive local windows through the
+current episode. A visible disappearance dates the start of an empty
+piece. A higher-priority date's hidden scope can become decisive later,
+even without changing the projected frame. Admission can then bound
+publication between disappearance and detection. Replay at a trusted
+identity pair still requires the exact recorded publication.
+
 The guard remains responsible for omitted history, the first release,
 date completeness and the establishment of a true anchor. Replay shares
 the evidence indexes, calendar geometry, witness and record helpers.

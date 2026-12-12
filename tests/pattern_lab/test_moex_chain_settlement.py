@@ -470,3 +470,100 @@ def test_f4_independent_suffix(tmp_path,mode):
         assert r['finalEquity']==(11000 if mode in ('empty','emptyRun','replace') else None)
         assert r['completed']==(mode=='replace')
     _checked(p,tmp_path,check)
+
+
+def _halt(p,owner,a,b,known):
+    p.slots[owner]['restrictions'] = [dict(start=T+a*M,end=T+b*M,knownAt=known,reason='halt',sourceRefs=['local'])]
+
+
+@pytest.mark.parametrize('pay',[10,20])
+@pytest.mark.parametrize('delta',[-1,0,1])
+@pytest.mark.parametrize('bounds',[(10,11),(6,12)],ids=['new','clip'])
+def test_h1_halt(tmp_path,pay,delta,bounds):
+    p = Case(2)
+    p.ds.pop()
+    p.rules[0]['expiry']['fixed'] = 275
+    p.x[0]['completionAt'] = T+pay*M
+    _halt(p,1,*bounds,SNAP+delta)
+    def check(r):
+        c, = r['claims']
+        trade, = r['trades']
+        assert c['snapshotAt']==trade['exitTime']==SNAP and c['fee']==trade['fees']==275
+        assert trade['recognizedAt']==T+pay*M and trade['gross']==1000 and trade['reasons']==['expiry']
+        assert r['states'][-1]['balance']==10725 and r['exposureKnown'] and not r['unresolvedExposure']
+        diag = r['diagnostic']
+        assert (diag['balance'],diag['equity'],diag['fees'],diag['trades'])==(
+            10725 if pay==10 else 9725,10725,275,int(pay==10))
+        u, = r['unavailable']
+        assert (u['reason'],u['seriesId'],u['knownAt'])==('unsupportedExecution:halt',p.slots[1]['seriesId'],SNAP+delta)
+        assert (u['start'],u['end'],u['affectedPhase'])==(SNAP,T+bounds[1]*M,'incoming')
+        assert u['detectedAt']==r['coverage'][-1]['end']==SNAP+max(0,delta)
+        assert u['detectedPhase']==('support' if delta>0 else 'incoming')
+        assert u['lastSupportedPhase']==('settlement' if pay==10 else 'snapshot')
+        assert r['activations'][1]['firstOpenAt']==(SNAP if delta>0 else None)
+        assert not r['completed'] and r['performance'] is r['finalEquity'] is None
+    _checked(p,tmp_path,check)
+
+
+@pytest.mark.parametrize('mode', ['before','tie','after','past','last','end','same','cancelA','cancelB','noHalt'])
+def test_h1_elapsed(tmp_path,mode):
+    p = Case(2)
+    p.ds.pop()
+    p.rules[0]['expiry']['fixed'] = 275
+    p.x[0]['completionAt'] = END
+    at = {'before':SNAP-1,'after':SNAP+1,'last':END-1,'end':END,'same':T+S}.get(mode,SNAP)
+    if mode.startswith('cancel'):
+        p.ds[0]['emittedAt'] = T+6*M
+    if mode!='noHalt':
+        _halt(p,int(mode=='cancelB'),5 if mode=='same' else 6,7 if mode=='past' else 12,at)
+    def check(r):
+        if mode in ('noHalt','end'):
+            assert r['completed'] and r['finalEquity']==10725 and not r['unavailable']
+            return
+        u, = r['unavailable']
+        assert u['detectedAt']==at and u['affectedPhase']=='incoming' and r['finalEquity'] is None
+        assert u['detectedPhase']==('incoming' if mode in ('same','cancelB') else 'support')
+        if mode.startswith('cancel'):
+            reason = 'retired' if mode=='cancelB' else 'unavailablePrefix'
+            assert r['cancellations']==[dict(id='SiH0',reason=reason,time=SNAP)]
+            assert r['decisionHistory'][-1]['phase']=='support' and not r['fills']
+        elif mode=='same':
+            assert not r['fills'] and r['dispositions'][0]['status']=='unprocessed'
+        else:
+            assert (u['start'],u['end'])==(T+6*M,T+7*M if mode=='past' else SNAP)
+            if at<=SNAP:
+                assert u['lastSupportedPhase']==('close' if at==SNAP else 'entryAfterFee')
+                assert not r['claims'] and r['unresolvedExposure']==1 and not r['exposureKnown']
+            else:
+                assert r['trades'][0]['recognizedAt']==END and r['states'][-1]['balance']==10725
+                assert u['lastSupportedPhase']=='snapshot'
+    _checked(p,tmp_path,check)
+
+
+@pytest.mark.parametrize('delta',[-1,0,1])
+def test_h1_hold(tmp_path,delta):
+    p = _hold()
+    pay = T+12*M+delta
+    p.x[0].update(usableAt=pay,completionAt=pay)
+    _halt(p,1,12,13,T+9*M)
+    def check(r):
+        assert [(u['detectedAt'],u['detectedPhase'],u['reason']) for u in r['unavailable']]==[
+            (SNAP+1,'claimMark','staleMark')]+[(T+12*M,'incoming','unsupportedExecution:halt')]*(delta>0)
+        assert r['finalEquity'] is None and r['states'][-1]['balance']==11000
+        assert r['coverage'][-1]['end']==SNAP+1 and len(r['activations'])==1
+    _checked(p,tmp_path,check)
+
+
+@pytest.mark.parametrize('a,b,notice',[(12,16,15),(12,16,17),(12,13,17),(15,16,15),(16,17,14),(16,17,17)])
+def test_h1_private(tmp_path,a,b,notice):
+    p = _hold()
+    p.x[0].update(usableAt=T+3*S,completionAt=T+3*S)
+    _halt(p,1,a,b,T+notice*M)
+    def check(r):
+        u = r['unavailable']
+        assert len(u)==1+(a<15) and u[0]['reason']=='staleMark'
+        assert r['diagnostic']['equity']==10000 and r['states'][-1]['balance']==11000 and r['finalEquity'] is None
+        if a<15:
+            assert (u[1]['start'],u[1]['end'],u[1]['detectedPhase'])==(T+a*M,T+b*M,'support')
+            assert u[1]['detectedAt']==T+notice*M and u[1]['lastSupportedPhase']==('snapshot' if notice==15 else 'settlement')
+    _checked(p,tmp_path,check)

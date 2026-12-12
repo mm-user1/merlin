@@ -250,3 +250,183 @@ def test_f1_shortest_proof(tmp_path,minutes,challenge):
     else:
         assert r['completed'] and r['finalEquity'] == 10000
     assert validate_chain(prepared,r)
+
+
+def _handover(length=1440,edge=15*M,notice=0,positive=False):
+    from ._moex_chain import phase,revisions
+    p = break_case(20)
+    p.request['end'] = T+3*S
+    p.rules[0]['expiry']['fixed'] = 275
+    p.rules[0]['ordinary']['fixed'] = 47
+    def spans(at,n):
+        end = T+at+n*M
+        return [phase(T,T+at),phase(T+at,end,False),phase(end,T+2880*M)]
+    changes = [(T,True,spans(15*M,20))] if notice else []
+    p.items[1] = revisions(p.items[1],changes+[(T+notice,True,spans(edge,length))])
+    if positive:
+        p.items[1]['rows'] = [dict(p.rows[2],timestamp=T+2*S,end=T+3*S,blockStart=T)]
+    return p
+
+
+def _dispute_b(p,when):
+    if when:
+        p.notice('roster',T+when*M,min(T+when*M,p.slots[1]['eligibleAt']))
+        p.bundle['amendments'][-1]['seriesId'] = p.slots[1]['seriesId']
+
+
+@pytest.mark.parametrize('length',[1439,1440,1441])
+@pytest.mark.parametrize('notice,positive',[(0,True),(10,True),(0,False),(10,False)])
+def test_h2_incoming(tmp_path,length,notice,positive):
+    from moex_execution import execute_chain,validate_chain
+    p = _handover(length,positive=positive)
+    p.items[1]['context']['calendar']['dates'][0]['revisions'][0]['knownAt'] = T+notice*M
+    prepared = p.prepare(tmp_path)
+    r = execute_chain(prepared)
+    assert r['completed'] and r['performance']==r['diagnostic'] and r['finalEquity']==10725
+    assert len(r['fills'])==len(r['claims'])==len(r['trades'])==1 and not r['policyFailures']
+    assert r['claims'][0]['reasons']==r['trades'][0]['reasons']==['expiry']
+    assert r['activations'][1]['firstOpenAt']==(T+2*S if positive else None)
+    assert validate_chain(prepared,r)
+
+
+@pytest.mark.parametrize('mode',['early','before','tie','after','dispute','earned','prior'])
+def test_h2_ownership(tmp_path,mode):
+    from moex_execution import execute_chain,validate_chain
+    from ._moex_chain import phase,revisions
+    at = {'early':0,'before':2*S-1,'after':2*S+1}.get(mode,2*S)
+    p = _handover(edge=3*S-1,notice=at)
+    if mode=='dispute':
+        p = _handover(positive=True)
+        _dispute_b(p,4)
+    if mode=='earned':
+        p.bar(2,100,100,50,100)
+        p.rules[0]['ordinary']['fixed'] = 30
+    if mode=='prior':
+        p = _handover()
+        p.rows.pop(2)
+        rev = p.items[1]['context']['calendar']['dates'][0]['revisions'][0]
+        p.items[1] = revisions(p.items[1],[(T,True,[phase(T,T+2*S),phase(T+2*S,T+1455*M,False),
+                                     phase(T+1455*M,T+2880*M)]),(T+2*S,True,rev['components'])])
+    prepared = p.prepare(tmp_path)
+    r = execute_chain(prepared)
+    assert r['states'][-1]['balance']=={'early':9953,'earned':4970}.get(mode,10725)
+    missed = mode in ('before','tie','prior')
+    assert len(r['policyFailures'])==int(missed)
+    if missed:
+        miss, = r['policyFailures']
+        assert miss['time']==(T+S if mode=='prior' else T+at)
+        assert miss['phase']==('support' if mode=='tie' else 'incoming')
+        assert miss['flatten']==T+S and miss['seriesId']==p.slots[0]['seriesId']
+    if mode=='prior':
+        assert r['finalEquity']==10725 and not r['completed']
+    else:
+        u, = r['unavailable']
+        assert u['detectedAt']==T+max(at,2*S)
+        assert (u['reason'],u['detectedPhase'])==(
+            ('contraryNotice','activation') if mode=='dispute' else ('unsupported','incoming'))
+    assert r['trades'][0]['reasons']=={'early':['longBreak'],'earned':['stop']}.get(mode,['longBreak']*missed+['expiry'])
+    assert len(r['claims'])==int(mode not in ('early','earned'))
+    assert validate_chain(prepared,r)
+
+
+def _long_wait(mode,when,length=1440):
+    from ._moex_chain import phase,revisions
+    p = break_case(20)
+    p.request['end'] = T+1460*M
+    snap = T+(1449 if mode.startswith('essential') else 1450)*M
+    p.slots[0]['snapshotAt'] = p.slots[1]['eligibleAt'] = snap
+    p.x[0].update(observedAt=snap,usableAt=snap,completionAt=snap)
+    p.rules[0]['expiry']['fixed'] = 275
+    p.rules[0]['ordinary']['fixed'] = 47
+    if mode!='short':
+        p.rules[0]['maxMarkAgeMs'] = 2*86400000
+    p.ds[0]['maxHoldingMs'] = S if mode=='essentialLimit' else 2*86400000
+    if mode=='essentialIdle':
+        p.ds.clear()
+    if mode in ('pending','essentialPending'):
+        p.ds[0]['emittedAt'] = T+M
+    if mode in ('empty','edge','extension','short'):
+        p.rows.pop(2)
+    last = T+4000*M
+    p.slots[1].update(lastTradeEnd=last,snapshotAt=last)
+    b = p.items[1]['context']
+    b['coverage'][0]['end'] = b['assurance']['requestEnd'] = last
+    b['calendar']['dates'][0]['revisions'][0]['dateScope']['end'] = last
+    hours = [phase(T,T+1455*M,False),phase(T+1455*M,last)]
+    if mode=='edge':
+        hours = [phase(T,last)]
+    if mode in ('sale','pending','empty'):
+        a = T+1451*M
+        hours = [phase(T,a),phase(a,a+length*M,False),phase(a+length*M,last)]
+    p.items[1] = revisions(p.items[1],[(T,True,hours)])
+    _dispute_b(p,when)
+    return p
+
+
+@pytest.mark.parametrize('when',[4,6,None])
+@pytest.mark.parametrize('length',[1439,1440,1441])
+def test_h3_sale(tmp_path,when,length):
+    from moex_execution import execute_chain,validate_chain
+    prepared = _long_wait('sale',when,length).prepare(tmp_path)
+    r = execute_chain(prepared)
+    assert len(r['fills'])==2 and not r['policyFailures'] and not r['claims']
+    trade, = r['trades']
+    assert (trade['exitTime'],trade['exitPrice'],trade['fees'],trade['reasons'])==(T+S,100,47,['longBreak'])
+    assert r['exposureKnown'] and r['diagnostic']['balance']==9953 and r['finalEquity'] is None
+    u, = r['unavailable']
+    assert u['detectedAt']==T+1450*M
+    assert (u['reason'],u['detectedPhase'])==(
+        ('contraryNotice','activation') if when else ('unsupported','incoming'))
+    assert validate_chain(prepared,r)
+
+
+@pytest.mark.parametrize('mode',['empty','extension','edge','short','pending'])
+@pytest.mark.parametrize('when',[4,6,None])
+def test_h3_misses(tmp_path,mode,when):
+    from moex_execution import execute_chain,validate_chain
+    prepared = _long_wait(mode,when).prepare(tmp_path)
+    r = execute_chain(prepared)
+    misses = r['policyFailures']
+    blocked = when==6 or mode=='empty' and when==4
+    if mode=='pending':
+        assert not misses and not r['fills'] and r['diagnostic']['fees']==0
+        assert r['cancellations']==[dict(id='SiH0',time=T+S,reason='longBreakEmbargo')]
+        assert r['unavailable'][0]['detectedAt']==T+1450*M
+    else:
+        first = 1450 if mode in ('edge','empty') else 1455
+        assert [(d['start'],d['reopen']) for d in misses]==[(T+10*M,None if when==4 else T+first*M)]+[
+            (T+1451*M,T+2891*M)]*(mode=='empty' and when!=4)
+        assert all(d['time']==d['flatten']==T+S and d['phase']=='incoming' for d in misses)
+        if blocked or mode=='short':
+            u, = r['unavailable']
+            assert not r['claims'] and r['unresolvedExposure']==1 and not r['exposureKnown']
+            assert r['diagnostic']['balance']==10000 and r['diagnostic']['fees']==0
+            if blocked:
+                assert (u['start'],u['end'],u['affectedPhase'])==(T+S,T+S,'incoming')
+                assert (u['reason'],u['detectedAt'],u['detectedPhase'])==(
+                    'contraryNotice',T+max(when,5)*M,'support' if when==6 else 'incoming')
+            else:
+                assert (u['reason'],u['detectedAt'])==('staleMark',T+1444*M+1)
+        else:
+            c, = r['claims']
+            assert c['reasons']==['longBreak','expiry'] and c['fee']==275
+            assert r['states'][-1]['balance']==10725 and len(r['trades'])==1
+            if when or mode=='empty':
+                u, = r['unavailable']
+                assert u['detectedAt']==T+1450*M and u['detectedPhase']==('activation' if when else 'incoming')
+    assert r['finalEquity']==(10725 if not when and mode in ('extension','edge') else None)
+    assert r['performance'] is None and validate_chain(prepared,r)
+
+
+@pytest.mark.parametrize('mode',['essential','essentialIdle','essentialPending','essentialLimit'])
+def test_h3_essential(tmp_path,mode):
+    from moex_execution import execute_chain,validate_chain
+    prepared = _long_wait(mode,4).prepare(tmp_path)
+    r = execute_chain(prepared)
+    u, = r['unavailable']
+    assert (u['reason'],u['detectedAt'],u['detectedPhase'])==('contraryNotice',T+S,'incoming')
+    assert r['diagnostic']['balance']==10000 and not r['trades']
+    assert r['unresolvedExposure']==int(mode in ('essential','essentialLimit'))
+    if mode=='essentialPending':
+        assert r['cancellations']==[dict(id='SiH0',time=T+S,reason='unavailablePrefix')]
+    assert validate_chain(prepared,r)

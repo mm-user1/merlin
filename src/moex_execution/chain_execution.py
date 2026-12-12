@@ -186,18 +186,17 @@ class _Account:
                 synthetic=False,bucket=t,markSource=self.source,ruleId=rule['id']))
             self.mark_state(t,'entryAfterFee')
 
-    def require_duties(self,duties,t,phase):
-        for _,participants in duties:
-            for owner in participants:
-                if not self.log.use(owner,'roster',t,phase):
-                    return False
-        return True
+    def require_break(self,owners,t,phase):
+        return all(self.log.use(owner,'roster',t,phase) for owner in owners)
 
     def missed(self,duties,t,phase):
-        for duty,_ in duties:
+        for duty,owners in duties:
             key = self.tl.duty_id(t,duty)
             if key not in self.misses:
+                if not self.require_break(owners,t,phase):
+                    return
                 self.misses.add(key)
+                duty = self.log.published_duty(duty,t,phase)
                 why = 'missedLongBreakFlatten' if t == duty['flatten'] else 'lateKnownBreakNoOpportunity'
                 self.log.add('policyFailures',dict(seriesId=self.entry['seriesId'],time=t,phase=phase,reason=why,**duty))
 
@@ -217,6 +216,8 @@ class _Account:
         if t == w.begin and not self.log.lost:
             self.activation = self.log.add('activations',dict(seriesId=sid,activatedAt=t,retiredAt=None,
                                                               firstOpenAt=None,firstReadyAt=None))
+        if self.log.restricted(w,t):
+            return
         fact,row,loss = w.market(t)
         if loss:
             self.log.loss(t,'incoming',sid,**loss)
@@ -230,7 +231,7 @@ class _Account:
                 self.activation['firstOpenAt'] = t
         duties,reopened = self.tl.geometry(t)
         self.reopen = max(self.reopen,reopened)
-        if not self.require_duties(duties,t,'incoming'):
+        if duties and not self.require_break(duties[0][1],t,'incoming'):
             return
         if self.position:
             r = self.log.tariff(w,t,'incoming',self.position['id'])
@@ -253,6 +254,8 @@ class _Account:
                 self.mandatory = True
                 if not row:
                     self.missed(duties,t,'incoming')
+                    if self.log.lost:
+                        return
         if self.order:
             deadline = w.deadline(self.order,t)
             if deadline is not None and t >= deadline:
@@ -300,8 +303,8 @@ class _Account:
                     self.cancel(t,'support','retired')
                 if t in tl.retiring:
                     if self.position and t < tl.end:
-                        duties,_ = tl.geometry(t)
-                        if duties and self.require_duties(duties,t,'support'):
+                        duties = tl.retiring_duties(t)
+                        if duties:
                             self.mandatory = True
                             self.missed(duties,t,'support')
                     if not log.lost:
