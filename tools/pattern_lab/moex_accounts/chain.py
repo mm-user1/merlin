@@ -5,7 +5,7 @@ import hashlib
 from data_provider import moex_data as data, moex_calendar as calendar, moex_manifest as meta
 from moex_execution import contracts as c, chain_contracts as chain
 from moex_execution.chain_finance import PROFILES, financial, schedule
-from .preparation import _frames, _calendar_loss
+from .preparation import _frames, _loss_witness
 
 
 def _evidence(evidence):
@@ -83,11 +83,11 @@ def _project(session, slot, active, start, end, timeframe, ds, price):
     raw['rows'] = whole
     # Retain the account-start view even for a successor with a later first price.
     frames = _frames(raw,start,min(end,slot['snapshotAt']),min(warm,a),notice_end=end,
-                     trade_end=slot['lastTradeEnd'])
+                     trade_end=slot['lastTradeEnd'],active=active)
     m['frames'] = frames
-    lo, hi = (a+c.STEP-1)//c.STEP*c.STEP, b//c.STEP*c.STEP
-    if lo < hi:
-        m['calendarSupportLoss'] = _calendar_loss(raw,frames,lo,hi)
+    issue = chain.first_gap(m,a,b)
+    if issue:
+        m['calendarSupportLoss'] = _loss_witness(raw,*issue)
     reader = dict(seriesId=sid, readerIdentity=raw['readerIdentity'],
                   cardFinancial=deepcopy(raw['card']['financial']), coverageSourceRefs=sorted(assurance['sourceRefs']))
     for values in (reader['cardFinancial']['references'],reader['coverageSourceRefs']):

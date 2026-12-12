@@ -18,6 +18,7 @@ class _Account:
         self.mandatory = False
         self.activation = self.open_bar = None
         self.release = self.reopen = 0
+        self.misses = set()
 
     def cancel(self,t,phase,reason):
         if self.order:
@@ -148,8 +149,8 @@ class _Account:
             return
         for target in w.dependencies(d):
             self.log.origin(w.sid,target,t,'decision',d['id'])
-        if self.log.lost:
-            return
+            if self.log.lost:
+                return
         rule = self.log.tariff(w,t,'decision',d['id'])
         if rule:
             self.cancel(t,'decision','replaced')
@@ -185,24 +186,43 @@ class _Account:
                 synthetic=False,bucket=t,markSource=self.source,ruleId=rule['id']))
             self.mark_state(t,'entryAfterFee')
 
+    def require_duties(self,duties,t,phase):
+        for _,participants in duties:
+            for owner in participants:
+                if not self.log.use(owner,'roster',t,phase):
+                    return False
+        return True
+
+    def missed(self,duties,t,phase):
+        for duty,_ in duties:
+            key = self.tl.duty_id(t,duty)
+            if key not in self.misses:
+                self.misses.add(key)
+                why = 'missedLongBreakFlatten' if t == duty['flatten'] else 'lateKnownBreakNoOpportunity'
+                self.log.add('policyFailures',dict(seriesId=self.entry['seriesId'],time=t,phase=phase,reason=why,**duty))
+
     def incoming(self,t):
         w = self.tl.owner(t)
         if not w:
             self.log.loss(t,'activation',None,'rosterGap')
             return
         sid = w.sid
+        if t == self.tl.start and self.tl.boundary and not self.log.use(self.tl.boundary,'roster',t,'activation'):
+            return
         if not self.log.use(sid,'roster',t,'activation'):
             return
-        if t == w.begin:
-            if w.data['support'] != 'present':
-                self.log.loss(t,'activation',sid,w.data['support'])
-                return
+        if t == w.begin and w.data['support'] != 'present':
+            self.log.loss(t,'activation',sid,w.data['support'])
+            return
+        if t == w.begin and not self.log.lost:
             self.activation = self.log.add('activations',dict(seriesId=sid,activatedAt=t,retiredAt=None,
                                                               firstOpenAt=None,firstReadyAt=None))
         fact,row,loss = w.market(t)
         if loss:
             self.log.loss(t,'incoming',sid,**loss)
             return
+        if self.log.lost:
+            return fact
         if t >= w.begin:
             if t == w.first:
                 self.activation['firstReadyAt'] = t
@@ -210,10 +230,7 @@ class _Account:
                 self.activation['firstOpenAt'] = t
         duties,reopened = self.tl.geometry(t)
         self.reopen = max(self.reopen,reopened)
-        for _,participants in duties:
-            for owner in participants:
-                self.log.use(owner,'roster',t,'incoming')
-        if self.log.lost:
+        if not self.require_duties(duties,t,'incoming'):
             return
         if self.position:
             r = self.log.tariff(w,t,'incoming',self.position['id'])
@@ -234,10 +251,8 @@ class _Account:
             self.cancel(t,'incoming','longBreakEmbargo')
             if self.position:
                 self.mandatory = True
-                for duty,_ in duties:
-                    if not row and not any(p['start'] == duty['start'] for p in self.log.arrays['policyFailures']):
-                        why = 'missedLongBreakFlatten' if t == duty['flatten'] else 'lateKnownBreakNoOpportunity'
-                        self.log.add('policyFailures',dict(seriesId=sid,time=t,phase='incoming',reason=why,**duty))
+                if not row:
+                    self.missed(duties,t,'incoming')
         if self.order:
             deadline = w.deadline(self.order,t)
             if deadline is not None and t >= deadline:
@@ -277,13 +292,21 @@ class _Account:
                 if self.open_bar and self.open_bar['end'] == t:
                     self.outgoing(t,self.open_bar)
                     self.open_bar = None
+            elif self.claim:
+                log.prove_elapsed(fact,t)
             log.discoveries(t)
             if not log.lost:
                 if self.order and t >= tl.windows[self.order['instrumentId']].slot['lastTradeEnd']:
                     self.cancel(t,'support','retired')
                 if t in tl.retiring:
-                    self.activation['retiredAt'] = t
-                    if self.position:
+                    if self.position and t < tl.end:
+                        duties,_ = tl.geometry(t)
+                        if duties and self.require_duties(duties,t,'support'):
+                            self.mandatory = True
+                            self.missed(duties,t,'support')
+                    if not log.lost:
+                        self.activation['retiredAt'] = t
+                    if self.position and not log.lost:
                         self.snapshot(t,tl.retiring[t])
             if self.claim:
                 self.settle(t)
@@ -297,13 +320,13 @@ class _Account:
                             self.stale(t,'terminal')
                         else:
                             self.close(t,'terminal',self.mark,self.due(t)+['syntheticTerminal'],None)
-            elif not log.lost:
+            elif not log.lost or self.claim and log.proving():
                 fact = self.incoming(t)
             if log.lost:
                 self.cancel(*log.freeze[:2],'unavailablePrefix')
-            if t == tl.end or log.lost and not self.claim:
+            if t == tl.end:
                 break
-            if self.position or self.claim and self.claim['finalK'] is None:
+            if self.position and not log.lost or self.claim and self.claim['finalK'] is None:
                 expiry = self.source+self.rule['maxMarkAgeMs']+1
                 if t < expiry < following:
                     t = expiry

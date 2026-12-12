@@ -145,3 +145,108 @@ def test_reject_outside_band_once(tmp_path):
     r = p.run(tmp_path)
     assert r['dispositions'][0]['reason'] == 'outsideFrozenBand' and not r['fills']
     assert [h['disposition']['status'] for h in r['decisionHistory']] == ['pending','rejected']
+
+
+def _edge(edge, length, end=15, listing=12, known=0):
+    from ._moex_chain import phase, revisions
+    p = break_case(20)
+    p.request['end'] = T+end*M
+    p.slots[0]['snapshotAt'] = p.x[0]['completionAt'] = T+12*M
+    p.slots[1]['eligibleAt'] = T+listing*M
+    def hours(n):
+        return [phase(T,T+listing*M,False),phase(T+listing*M,T+edge*M),
+                phase(T+edge*M,T+(edge+n)*M,False),phase(T+(edge+n)*M,T+2880*M)]
+    changes = [(T,True,hours(20))] if known else []
+    p.items[1] = revisions(p.items[1],changes+[(T+known*M,True,hours(length))])
+    return p
+
+
+@pytest.mark.parametrize('end,edge',[(15,15),(20,15),(15,16),(15,19),(15,20)])
+def test_f1_cutoff_and_displacement(tmp_path,end,edge):
+    from moex_execution import execute_chain,validate_chain
+    ids = []
+    for length in (1439,1440,1441):
+        p = _edge(edge,length,end)
+        prepared = p.prepare(tmp_path/str(length))
+        doc = prepared.document()
+        ids.append(doc['inputId'])
+        assert [(m['readStart'],m['readEnd']) for m in doc['slices']] == [(T-S,T+2*S),(T,T+end*M)]
+        r = execute_chain(prepared)
+        sale = length >= 1440 and edge < 20
+        assert r['completed'] and r['finalEquity'] == (10000 if sale else 11000)
+        assert len(r['claims']) == int(not sale)
+        trade, = r['trades']
+        assert trade['exitTime'] == (T+S if sale else T+12*M)
+        assert trade['reasons'] == (['longBreak'] if sale else ['expiry'])
+        assert validate_chain(prepared,r)
+    assert (ids[0] == ids[1]) == (edge == 20)
+    if edge == 20:
+        assert len(set(ids)) == 1
+
+
+@pytest.mark.parametrize('variant',['gap','noWarm','missing','farListing','price','late','terminal'])
+def test_f1_calendar_scope(tmp_path,variant):
+    from moex_execution import execute_chain,validate_chain
+    p = _edge(19,1440,listing=16) if variant == 'farListing' else _edge(15,1440,known=7 if variant=='late' else 0)
+    b = p.items[1]['context']
+    if variant == 'gap':
+        rev = b['calendar']['dates'][0]['revisions'][0]
+        rev['complete'] = False
+        rev['components'][1]['end'] = T+14*M
+    elif variant in ('noWarm','missing'):
+        p.slots[1]['support'] = 'missingWarmup' if variant=='noWarm' else 'missingSeries'
+    elif variant == 'price':
+        before = p.prepare(tmp_path/'base').document()
+        b['coverage'][0]['end'] = T+15*M
+    elif variant == 'farListing':
+        p.slots[1]['warmupStart'] = T+15*M
+    elif variant == 'terminal':
+        p.request['end'] = T+2*S
+    prepared = p.prepare(tmp_path/'case')
+    doc = prepared.document()
+    r = execute_chain(prepared)
+    assert (r['trades'][0]['reasons']==['longBreak']) == (variant in ('noWarm','farListing','price'))
+    if variant == 'price':
+        assert doc['inputId'] == before['inputId']
+    if variant == 'farListing':
+        assert doc['slices'][1]['readStart'] is doc['slices'][1]['readEnd'] is None
+    if variant == 'gap':
+        assert r['supportedThrough'] == T+14*M
+    if variant in ('noWarm','missing'):
+        assert r['supportedThrough'] == T+12*M and r['unavailable'][0]['reason'] == p.slots[1]['support']
+    if variant == 'late':
+        assert r['policyFailures'][0]['time'] == T+7*M
+    if variant == 'terminal':
+        assert len(doc['slices']) == 1 and not r['claims']
+    assert validate_chain(prepared,r)
+
+
+@pytest.mark.parametrize('minutes',[1439,1440])
+@pytest.mark.parametrize('challenge',[False,True])
+def test_f1_shortest_proof(tmp_path,minutes,challenge):
+    from ._moex_chain import phase,revisions
+    from moex_execution import execute_chain,validate_chain
+    p = _edge(15,1440)
+    snap = T+(10+minutes)*M
+    p.request['end'] = T+1460*M
+    p.ds[0]['maxHoldingMs'] = 2*86400000
+    p.slots[0]['snapshotAt'] = p.x[0]['completionAt'] = p.slots[1]['eligibleAt'] = snap
+    p.items[1] = revisions(p.items[1],[(T,True,[phase(T,T+1460*M,False),phase(T+1460*M,T+2880*M)])])
+    if challenge:
+        p.notice('roster',T+4*M,T+4*M)
+        p.bundle['amendments'][0]['seriesId'] = p.slots[1]['seriesId']
+    prepared = p.prepare(tmp_path)
+    r = execute_chain(prepared)
+    essential = minutes == 1439
+    assert not r['claims'] and r['diagnostic']['fees'] == 0
+    assert len(r['fills']) == (1 if challenge and essential else 2)
+    if r['trades']:
+        assert r['trades'][0]['exitTime'] == T+S and r['trades'][0]['reasons'] == ['longBreak']
+    if challenge:
+        u, = r['unavailable']
+        assert (u['seriesId'],u['knownAt'],u['dependency']) == (p.slots[1]['seriesId'],T+4*M,'roster')
+        assert (u['detectedAt'],u['detectedPhase']) == ((T+S,'incoming') if essential else (snap,'activation'))
+        assert r['finalEquity'] is None and r['exposureKnown'] != essential
+    else:
+        assert r['completed'] and r['finalEquity'] == 10000
+    assert validate_chain(prepared,r)

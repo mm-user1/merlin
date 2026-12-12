@@ -58,6 +58,7 @@ def _fold(doc,result):
     opened = {}
     release = reopen = 0
     forced = False
+    incurred = set()
     source = price = active_rule = None
 
     def cancel(phase,reason):
@@ -103,6 +104,17 @@ def _fold(doc,result):
         log.state(sample(t,phase+'AfterFee',f['seriesId'],active_rule,cash,mark=level,source=source))
         held,forced = None,False
 
+    def check_breaks(breaks,phase):
+        return all(log.use(key,'roster',t,phase) for _,participants in breaks for key in participants)
+
+    def misses(breaks,phase):
+        for duty,_ in breaks:
+            key = calendar.duty_id(t,duty)
+            if key not in incurred:
+                incurred.add(key)
+                reason = 'lateKnownBreakNoOpportunity' if duty['flatten'] != t else 'missedLongBreakFlatten'
+                log.add('policyFailures',dict(duty,seriesId=held['instrumentId'],reason=reason,time=t,phase=phase))
+
     def stale(phase):
         log.loss(t,phase,entry['seriesId'],'staleMark',knownAt=t,decision=entry['decisionId'])
 
@@ -135,12 +147,19 @@ def _fold(doc,result):
                     else:
                         price = completed['close']
                         position_sample('close')
+        elif hold:
+            log.prove_elapsed(fact,t)
         log.discoveries(t)
         if not log.lost:
             if intent and calendar.windows[intent['instrumentId']].slot['lastTradeEnd'] <= t:
                 cancel('support','retired')
             retiring = calendar.retiring.get(t)
-            if retiring:
+            if retiring and held and t < calendar.end:
+                pending,_ = calendar.geometry(t)
+                if pending and check_breaks(pending,'support'):
+                    forced = True
+                    misses(pending,'support')
+            if retiring and not log.lost:
                 opened[retiring.sid]['retiredAt'] = t
                 if held:
                     r = log.tariff(retiring,t,'snapshot',held['id'])
@@ -194,9 +213,9 @@ def _fold(doc,result):
                     else:
                         offset('terminal',price,mandatory()+['syntheticTerminal'])
             break
-        if log.lost:
-            if not hold:
-                break
+        if log.lost and not (hold and log.proving()):
+            continue
+        if t == calendar.start and calendar.boundary and not log.use(calendar.boundary,'roster',t,'activation'):
             continue
         w = calendar.owner(t)
         if w is None:
@@ -205,15 +224,17 @@ def _fold(doc,result):
         sid = w.sid
         if not log.use(sid,'roster',t,'activation'):
             continue
-        if w.begin <= t and sid not in opened:
-            if w.data['support'] != 'present':
-                log.loss(t,'activation',sid,w.data['support'])
-                continue
+        if w.begin <= t and w.data['support'] != 'present':
+            log.loss(t,'activation',sid,w.data['support'])
+            continue
+        if not log.lost and w.begin <= t and sid not in opened:
             opened[sid] = log.add('activations',dict(seriesId=sid,activatedAt=w.begin,
                                       retiredAt=None,firstOpenAt=None,firstReadyAt=None))
         fact,row,issue = w.market(t)
         if issue:
             log.loss(t,'incoming',sid,**issue)
+            continue
+        if log.lost:
             continue
         if sid in opened:
             current = opened[sid]
@@ -223,29 +244,24 @@ def _fold(doc,result):
                 current['firstReadyAt'] = w.first
         breaks,edge = calendar.geometry(t)
         reopen = max(reopen,edge)
-        for owner in {key for _,participants in breaks for key in participants}:
-            log.use(owner,'roster',t,'incoming')
-        if log.lost:
+        if not check_breaks(breaks,'incoming'):
             continue
         if held:
             old = active_rule
             active_rule = log.tariff(w,t,'incoming',held['id'])
             if not active_rule:
-                break
+                continue
             if row:
                 price,source = row['open'],row['time']+60000*row['firstOffset']
             if source+active_rule['maxMarkAgeMs'] < t:
                 stale('incoming')
-                break
+                continue
             if row or old['id'] != active_rule['id']:
                 position_sample('incoming')
             if breaks:
                 forced = True
-                missed = {p['start'] for p in log.arrays['policyFailures']}
-                for duty,_ in breaks:
-                    if not row and duty['start'] not in missed:
-                        reason = 'lateKnownBreakNoOpportunity' if duty['flatten'] != t else 'missedLongBreakFlatten'
-                        log.add('policyFailures',dict(duty,seriesId=sid,reason=reason,time=t,phase='incoming'))
+                if not row:
+                    misses(breaks,'incoming')
         if intent:
             due = w.deadline(intent,t)
             if log.failed or breaks:
@@ -261,6 +277,8 @@ def _fold(doc,result):
                 continue
             for origin in owner.dependencies(d):
                 log.origin(owner.sid,origin,t,'decision',d['id'])
+                if log.lost:
+                    break
             if log.lost:
                 break
             r = log.tariff(owner,t,'decision',d['id'])
@@ -274,10 +292,10 @@ def _fold(doc,result):
                 log.decision(d,t,'decision','pending','pending',**sized)
                 intent = dict(d,quantity=sized['quantity'])
         if log.lost:
-            break
+            continue
         if fact['state'] == 'boundaryFragment' and (held or intent and not t%c.STEP):
             log.loss(t,'open',sid,'mixedBoundary',t,fact['end'],fact['knownAt'],(held or intent)['id'])
-            break
+            continue
         if not row:
             continue
         if held:
@@ -293,7 +311,7 @@ def _fold(doc,result):
             d = intent
             r = log.tariff(w,t,'entry',d['id'])
             if not r:
-                break
+                continue
             intent = None
             price,q = row['open'],d['quantity']
             cost = fee(r['entry'],q,unit*price)

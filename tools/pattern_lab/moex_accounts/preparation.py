@@ -8,7 +8,25 @@ from moex_execution import contracts as c
 from moex_execution.schedule import normalized,scheduled_eligible,scheduled_runs,encounters
 
 
-def _frames(raw,start,end,warmup, *, notice_end=None,trade_end=None):
+def _chain_horizon(segments,active,end,last):
+    """Continue the incoming opening until an actual hole or a whole displacement."""
+    cursor = max(active,end)
+    for p in scheduled_runs(segments):
+        if p['end'] <= cursor:
+            continue
+        if p['start'] > cursor or cursor >= last:
+            break
+        if scheduled_eligible(p):
+            first = (cursor+c.STEP-1)//c.STEP*c.STEP
+            if first+c.STEP <= min(last,p['end']):
+                return first+c.STEP
+        elif p['state'] != 'closed':
+            break
+        cursor = min(p['end'],last)
+    return cursor
+
+
+def _frames(raw,start,end,warmup, *, notice_end=None,trade_end=None,active=None):
     context=raw['context'];rows=pd.DataFrame(raw['rows'],columns=data.COLUMNS)
     all_clocks=sorted({0,*((r['knownAt'] or 0) for d in context['calendar']['dates'] for r in d['revisions'])})
     # Find the last *relevant* pre-start change, not the last unrelated notice.
@@ -22,9 +40,22 @@ def _frames(raw,start,end,warmup, *, notice_end=None,trade_end=None):
             segments=[]
         else:
             full=normalized(calendar.segments(state,context['coverage'],min(p['start'] for p in components),max(p['end'] for p in components)))
+            horizon = end
+            if active is not None:
+                # The last in-scope owner may have no whole opening locally.
+                # Preserve schedule only outside the price horizon.
+                horizon = _chain_horizon(full,active,end,trade_end)
+                schedule_only = []
+                for p in full:
+                    if p['end'] > end and scheduled_eligible(p):
+                        if p['start'] < end:
+                            schedule_only.append(dict(p,end=end))
+                        p = dict(p,start=max(end,p['start']),state='unknown',reason='coverageUnmentioned')
+                    schedule_only.append(p)
+                full = normalized(schedule_only)
             # Include the connected neighbouring closure and its eligible boundary;
             # distant unrelated future schedules are not economic dependencies.
-            indexes=[i for i,s in enumerate(full) if s['start']<end and warmup<s['end']]
+            indexes=[i for i,s in enumerate(full) if s['start']<horizon and warmup<s['end']]
             if indexes:
                 lo,hi=min(indexes),max(indexes)
                 # Previous connected closure supplies reset/freshness context;
@@ -63,6 +94,8 @@ def _frames(raw,start,end,warmup, *, notice_end=None,trade_end=None):
                             if relevant:lower=min(lower,opening)
                     else:opening=None
                     previous=geometry[pos]['end'];pos+=1
+                if active is not None:
+                    upper = horizon
                 segments=[{**s,'start':max(lower,s['start']),'end':min(upper,s['end'])} for s in full if s['start']<upper and lower<s['end']]
             else:segments=[]
         if trade_end is not None:
@@ -263,16 +296,19 @@ def _calendar_loss(raw,frames,start,end):
         if reason is not None:selected=(clock,bucket,reason);break
     if selected is None:return None
     detection,bucket,reason=selected
+    return _loss_witness(raw,frame,detection,bucket,reason,bucket,min(end,bucket+c.STEP),rows.get(bucket))
+
+
+def _loss_witness(raw,frame,detection,bucket,reason,begin,history_end,row):
     context=raw['context'];mode=context['calendar']['mode']
     state=calendar.snapshot(context,detection)
-    cause=_selected_cause(frame,state,context['coverage'],bucket,min(end,bucket+c.STEP),reason,rows.get(bucket))
+    cause=_selected_cause(frame,state,context['coverage'],begin,history_end,reason,row)
     if cause is None or mode=='reconstructedZeroLatency':return dict(bucket=bucket,reason=reason,knownAt=None)
     kind,windows=cause
     def signature(snapshot):
         return tuple(tuple((p['start'],p['end'],p['owners']) for p in _semantic_parts(_source_parts(snapshot,[],a,b),kind)) for a,b in windows)
-    history_end=min(end,bucket+c.STEP)
     withdrawn=[]
-    for _,_,withdrawn in _cause_history(context,bucket,history_end,detection):pass
+    for _,_,withdrawn in _cause_history(context,begin,history_end,detection):pass
     witnesses={}
     for index,(a,b) in enumerate(windows):
         if all(not p['owners'] for p in _source_parts(state,[],a,b)):
@@ -284,7 +320,7 @@ def _calendar_loss(raw,frames,start,end):
             windows[index]=(left,right)
     selected_fact=signature(state)
     present=False;known=None
-    for clock,snapshot,withdrawn in _cause_history(context,bucket,history_end,detection):
+    for clock,snapshot,withdrawn in _cause_history(context,begin,history_end,detection):
         matches=signature(snapshot)==selected_fact and all(
             any(key==witness and left<=windows[index][0] and windows[index][1]<=right
                 for key,left,right in _missing_domains(snapshot,withdrawn,a,b,windows[index]))

@@ -234,3 +234,239 @@ def test_two_missed_duties_one_expiry_fee(tmp_path):
     assert [x['start'] for x in r['policyFailures']] == [SNAP,edge+M]
     assert r['claims'][0]['reasons'] == ['longBreak','expiry']
     assert r['diagnostic']['fees'] == 250 and r['performance'] is None
+
+
+def _checked(p,path,check):
+    from moex_execution import execute_chain,validate_chain
+    prepared = p.prepare(path)
+    result = execute_chain(prepared)
+    check(result)
+    assert validate_chain(prepared,result)
+
+
+@pytest.mark.parametrize('case',[5,7,10,'shift8','shift10','fee','stop','empty','dispute','end','flat'])
+def test_f2_retirement_duty(tmp_path,case):
+    from ._moex_chain import break_case,phase,revisions
+    clock = case if type(case) is int else 10
+    p = break_case(20,clock,1440)
+    shifted = case in ('shift8','shift10')
+    if shifted:
+        def hours(a,b):
+            return [phase(T,T+a*M),phase(T+a*M,T+b*M,False),phase(T+b*M,T+2880*M)]
+        p.items[1] = revisions(p.items[1],[(T,True,hours(10,30)),(T+7*M,True,hours(11,1451)),
+                                          (T+int(case[5:])*M,True,hours(10,1451))])
+    if case in ('fee','stop'):
+        p.rules[0]['expiry']['fixed'] = 250
+        p.rules[0]['ordinary']['fixed'] = 30
+    if case == 'stop':
+        p.bar(2,100,100,50,100)
+    if case == 'empty':
+        p = break_case(1440)
+        p.rows.pop(2)
+    if case == 'dispute':
+        p.notice('rule',SNAP,T,p.rules[0]['id'])
+    if case == 'end':
+        p.request['end'] = SNAP
+    if case == 'flat':
+        p.ds.clear()
+    def check(r):
+        if case in (5,'stop','dispute','end','flat'):
+            assert not r['policyFailures']
+            if case == 'dispute':
+                assert r['states'][-1]['phase']=='close' and r['supportedThrough']==SNAP and not r['claims']
+            else:
+                assert r['completed'] and r['finalEquity'] == {'stop':4970,'end':11000}.get(case,10000)
+                assert len(r['claims']) == int(case=='end')
+                if case == 5:
+                    assert r['fills'][-1]['time']==T+S and r['fills'][-1]['reasons']==['longBreak']
+            return
+        miss, = r['policyFailures']
+        when = 5 if case=='empty' else 7 if shifted else clock
+        assert miss == dict(time=T+when*M,seriesId=p.slots[0]['seriesId'],flatten=T+S,
+            phase='support' if when==10 else 'incoming',start=SNAP+shifted*M,reopen=T+(1450+shifted)*M,
+            reason='missedLongBreakFlatten' if case=='empty' else 'lateKnownBreakNoOpportunity')
+        claim, = r['claims']
+        trade, = r['trades']
+        assert trade['reasons']==claim['reasons']==['longBreak','expiry']
+        assert claim['fee']==r['diagnostic']['fees']==(250 if case=='fee' else 0)
+        assert len(r['fills'])==1 and r['finalEquity']==11000-claim['fee']
+        assert not r['economicFailure'] and not r['completed'] and r['performance'] is None
+    _checked(p,tmp_path,check)
+
+
+@pytest.mark.parametrize('extra',[False,True])
+@pytest.mark.parametrize('delay',[1,120000,600000,600001])
+def test_f3_late_rule(tmp_path,extra,delay):
+    p = Case()
+    p.extend()
+    p.items[0]['context']['coverage'][0]['end'] = SNAP
+    p.notice('rule',SNAP+delay,T,p.rules[0]['id'])
+    if extra:
+        p.ds.append(dict(p.ds[0],id='later',targetId=f'{T+S}:{SNAP}',originalRelease=SNAP,emittedAt=SNAP+M))
+    def check(r):
+        u = r['unavailable']
+        assert u[0]['reason']=='unsupported' and u[0]['detectedAt']==r['supportedThrough']==SNAP
+        assert r['unresolvedExposure']==1 and not r['exposureKnown'] and len(r['fills'])==1 and not r['claims']
+        assert r['performance'] is r['finalEquity'] is None and r['lastSupportedTime']==SNAP
+        if extra:
+            assert r['dispositions'][-1]['status']=='unprocessed' and r['dispositions'][-1]['actionAt']==SNAP
+        assert len(u)==1+int(delay<=600000)
+        if delay<=600000:
+            w = u[1]
+            assert (w['detectedAt'],w['detectedPhase'],w['knownAt'])==(SNAP+delay,'support',SNAP+delay)
+            assert (w['reason'],w['dependency'],w['start'],w['end'])==('contraryNotice','rule/SiH0',T+S,T+S)
+            assert (w['affectedPhase'],w['lastSupportedTime'],w['lastSupportedPhase'])==('decision',SNAP,'close')
+    _checked(p,tmp_path,check)
+
+
+@pytest.mark.parametrize('mode',['try5','try11','withdraw','extra','unused','superseded'])
+def test_f3_consumed_dependencies(tmp_path,mode):
+    from ._moex_chain import phase,revisions
+    p = Case()
+    p.extend()
+    p.items[0]['context']['coverage'][0]['end'] = SNAP
+    if mode in ('unused','superseded'):
+        p.change(SNAP)
+        if mode=='superseded':
+            p.ds[0]['emittedAt'] += M
+            p.change(T+S)
+            p.notice('rule',T+13*M,T+S,p.rules[1]['id'])
+        else:
+            p.notice('rule',T+12*M,SNAP,p.rules[1]['id'])
+    else:
+        hours = [phase(T,T+6*S)]
+        closed = [phase(T,T+6*S,False)]
+        p.items[0] = revisions(p.items[0],[(T,True,hours),(T+12*M,True,closed),
+                                          (T+13*M,True,hours),(T+14*M,True,closed)])
+        if mode.startswith('try'):
+            p.notice('rule',T+4*M,T,p.rules[0]['id'])
+            p.ds[0]['emittedAt'] = T+int(mode[3:])*M
+        if mode=='extra':
+            p.ds.append(dict(p.ds[0],id='later',targetId=f'{T+S}:{SNAP}',originalRelease=SNAP,emittedAt=SNAP+M))
+    def check(r):
+        u = r['unavailable']
+        if mode in ('unused','superseded'):
+            assert len(u)==1+(mode=='superseded')
+            if mode=='superseded':
+                assert u[-1]['start']==T+6*M and u[-1]['detectedAt']==T+13*M
+            return
+        if mode.startswith('try'):
+            assert not r['fills'] and r['dispositions'][0]['status']=='unprocessed'
+        if mode=='try5':
+            assert (u[0]['knownAt'],u[0]['detectedAt'],u[0]['affectedPhase'])==(T+4*M,T+S,'decision')
+        else:
+            assert u[0]['reason']=='unsupported'
+        assert [x['reason'] for x in u[1:]]==['laterCalendarContradiction']+['releasedTargetContradiction']*(mode!='try11')
+        assert all(x['detectedAt']==T+12*M for x in u[1:])
+        if mode!='try11':
+            assert u[-1]['targetId']==p.ds[0]['targetId']
+    _checked(p,tmp_path,check)
+
+
+def _hold(age=M,support='present'):
+    p = Case(2)
+    p.ds.pop()
+    p.slots[1].update(eligibleAt=T+12*M,support=support)
+    p.change(SNAP,maxMarkAgeMs=age)
+    p.x[0].update(usableAt=END,completionAt=END)
+    return p
+
+
+@pytest.mark.parametrize('support',['present','missingSeries','missingWarmup'])
+@pytest.mark.parametrize('age',[M,20*M])
+def test_f4_hold_proof(tmp_path,support,age):
+    p = _hold(age,support)
+    def check(r):
+        stale = age==M
+        ok = support=='present'
+        assert [(u['reason'],u['detectedAt']) for u in r['unavailable']]==(
+            [('staleMark',SNAP+1)]*stale+[(support,T+12*M)]*(not ok))
+        assert r['finalEquity']==(11000 if ok else None)
+        assert r['completed']==(ok and not stale) and bool(r['performance'])==r['completed']
+        assert len(r['trades'])==1 and r['states'][-1]['balance']==11000 and r['unresolvedExposure']==0
+        if stale:
+            assert r['diagnostic']['equity']==10000 and r['supportedThrough']==SNAP+1
+            assert len(r['activations'])==1 and r['coverage'][-1]['end']==SNAP+1
+    _checked(p,tmp_path,check)
+
+
+@pytest.mark.parametrize('mode',['zero','halt','calendar','postuse','postuseLong','empty','emptyRun','roster',
+                                  'before','exact','after','pending','afterDischarge','waitpre','waitused','replace'])
+def test_f4_independent_suffix(tmp_path,mode):
+    from ._moex_chain import phase,revisions
+    p = _hold(20*M if mode=='postuseLong' else M)
+    b = p.items[1]
+    x = p.x[0]
+    due = T+12*M
+    if mode=='zero':
+        row = b['rows'][3]
+        row.update(volumeContracts=0)
+        for k in row:
+            if 'positive' in k.lower():
+                row[k] = None
+    elif mode=='halt':
+        p.slots[1]['restrictions'] = [dict(start=T+3*S,end=END,knownAt=T+16*M,reason='halt',sourceRefs=['news'])]
+    elif mode=='calendar':
+        b['context']['coverage'][0]['end'] = T+3*S
+    elif mode.startswith('postuse'):
+        b['rows'] = []
+        def hours(edge):
+            return [phase(T,edge),phase(edge,T+3*S,False),phase(T+3*S,T+6*S)]
+        p.items[1] = revisions(b,[(T,True,hours(T+14*M)),(T+17*M,True,hours(due))])
+    elif mode in ('empty','emptyRun'):
+        b['rows'] = []
+        if mode=='emptyRun':
+            # No incidental clock at 15. One continuous supported run
+            # covers both empty bins during the private proof.
+            p.slots[1]['eligibleAt'] = SNAP
+    elif mode=='roster':
+        p.slots.pop()
+        p.rules.pop()
+        p.x.pop()
+    elif mode in ('before','exact','after'):
+        p.slots[1]['support'] = 'missingSeries'
+        x['usableAt'] = x['completionAt'] = due+{'before':-1,'exact':0,'after':1}[mode]
+    elif mode=='pending':
+        x['completionAt'] = END
+        p.notice('price',T+16*M,SNAP)
+    elif mode=='afterDischarge':
+        x['usableAt'] = x['completionAt'] = T+3*S
+        for t in (T+18*M,END):
+            p.notice('price',t,SNAP)
+    elif mode.startswith('wait'):
+        at = T+(9 if mode=='waitpre' else 11)*M
+        p.notice('roster',at,at)
+        p.bundle['amendments'][0]['seriesId'] = p.slots[1]['seriesId']
+    else:
+        x['usableAt'] = SNAP+1
+    def check(r):
+        u = r['unavailable']
+        gaps = [(w['reason'],w['detectedAt']) for w in u if w['reason']!='staleMark']
+        expected = {'zero':('zeroVolume',15),'halt':('unsupportedExecution:halt',16),'calendar':('unsupported',15),
+            'postuse':('laterCalendarContradiction',17),'postuseLong':('laterCalendarContradiction',17),
+            'roster':('rosterGap',10),'after':('missingSeries',12),'afterDischarge':('contraryNotice',18),
+            'waitpre':('contraryNotice',10),'waitused':('contraryNotice',11)}
+        if mode=='pending':
+            assert gaps==[('contraryNotice',END),('settlementPending',END)] and not r['trades']
+            assert u[-2]['knownAt']==T+16*M and r['claims'][0]['priceUsedAt'] is None
+            assert r['claims'][0]['completionUsedAt']==END
+        else:
+            assert gaps==([(expected[mode][0],T+expected[mode][1]*M)] if mode in expected else [])
+            assert r['states'][-1]['balance']==11000 and len(r['trades'])==1
+        if mode.startswith('postuse'):
+            assert (u[-1]['start'],u[-1]['end'])==(due,T+14*M)
+            assert len(r['activations'])==(2 if mode=='postuseLong' else 1)
+        if mode=='roster':
+            assert u[0]['seriesId'] is None
+        if mode.startswith('wait'):
+            dispute, = [w for w in u if w['reason']=='contraryNotice']
+            assert (dispute['start'],dispute['affectedPhase'],dispute['dependency'])==(SNAP,'activation','roster')
+            assert dispute['knownAt']==T+(9 if mode=='waitpre' else 11)*M
+            assert [(w['detectedAt'],w['reason']) for w in u if w!=dispute]==[(SNAP+1,'staleMark')]
+        if mode=='afterDischarge':
+            w = u[-1]
+            assert (w['start'],w['affectedPhase'],w['lastSupportedPhase'])==(T+3*S,'claimMark','settlement')
+            assert r['lastSupportedTime']==SNAP and r['diagnostic']['equity']==10000
+        assert r['finalEquity']==(11000 if mode in ('empty','emptyRun','replace') else None)
+        assert r['completed']==(mode=='replace')
+    _checked(p,tmp_path,check)

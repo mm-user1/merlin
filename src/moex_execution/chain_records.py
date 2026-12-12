@@ -1,4 +1,5 @@
 """Closed wire records, cumulative sample statistics and dependency witnesses."""
+from itertools import chain
 from fractions import Fraction
 
 from . import contracts as c
@@ -36,6 +37,8 @@ class Records:
         self.origins = {}
         self.witnesses = set()
         self.freeze = None
+        self.proof = []
+        self.proved_until = None
         self.amounts = 0
         self.state(sample(doc['start'],'initial',None,None,doc['capital']))
         for d in doc['decisions']:
@@ -60,6 +63,16 @@ class Records:
         if not self.failed and (item['equity'] <= 0 or item['headroom'] < 0):
             self.add('breaches',{k:item[k] for k in ('time','phase','seriesId','equity','maintenance','headroom','quantity')})
 
+    def proving(self):
+        return self.proved_until is not None
+
+    def prove_elapsed(self, fact, stop):
+        if self.proving() and self.proved_until < stop:
+            c.require(fact and fact['start'] <= self.proved_until and fact['end'] >= stop,
+                      'missing settlement hold interval')
+            append_coverage(self.proof,dict(fact,start=self.proved_until,end=stop))
+            self.proved_until = stop
+
     def elapsed(self, fact, stop):
         if fact and fact['start'] < stop:
             facts = self.arrays['coverage']
@@ -83,6 +96,10 @@ class Records:
         if key in self.witnesses:
             return
         self.witnesses.add(key)
+        if reason != 'staleMark':
+            self.proved_until = None
+        elif not self.lost and phase in ('snapshot','claimMark'):
+            self.proved_until = t
         last = self.arrays['states'][-1]
         if not self.lost:
             self.freeze = (t,phase,last,self.amounts,len(self.arrays['trades']),len(self.arrays['states']))
@@ -119,18 +136,20 @@ class Records:
         for key in tl.challenges[t]:
             if key in self.used:
                 self.use(*key,t,'support')
-        if self.lost and self.freeze[0] < t:
-            return
         for sid,x in tl.discovered[t]:
             if (sid,x['id']) in self.origins:
                 self.origin(sid,x,t,'support',self.origins[sid,x['id']])
         for w,f in tl.revisions[t]:
-            for fact in self.arrays['coverage']:
+            for fact in chain(self.arrays['coverage'],self.proof):
                 if fact['seriesId'] == w.sid and w.changed(fact,f):
                     self.loss(t,'support',w.sid,'laterCalendarContradiction',fact['start'],fact['end'],
                               f['knownAt'],affected='incoming')
                     break
         for w,r in tl.restrictions[t]:
+            if self.lost and not self.proving() and not any(
+                    f['seriesId'] == w.sid and f['start'] < r['end'] and r['start'] < f['end']
+                    for f in chain(self.arrays['coverage'],self.proof)):
+                continue
             self.loss(t,'support',w.sid,'unsupportedExecution:'+r['reason'],
                       max(w.begin,r['start']),min(w.stop,r['end']),r['knownAt'],affected='incoming')
 
@@ -161,7 +180,7 @@ class Records:
                      drawdown=[dd.numerator,dd.denominator],returnFraction=[last['equity']-capital,capital])
         complete = not (self.failed or self.lost or arrays['policyFailures'] or q or pending_claim)
         proven = not self.lost or (arrays['claims'] and arrays['claims'][-1]['recognizedAt'] == end
-                  and all(x['reason'] == 'staleMark' for x in arrays['unavailable']))
+                  and self.proved_until == end)
         value = dict(schema=RESULT,inputId=doc['inputId'],bundleId=doc['provenance']['bundleId'],
                      sources=doc['sources'],family=doc['family'],**arrays,completed=complete,
                      economicFailure=self.failed,unresolvedExposure=q,exposureKnown=not (q and self.lost),

@@ -69,3 +69,37 @@ def test_substitution_teardown(tmp_path,monkeypatch):
     with pytest.raises(AccountError,match='binding'):
         run_jobs([j],workers=2)
     assert aborted == [True]
+
+
+def test_f34_mixed_jobs(tmp_path):
+    from ._moex_chain import T,S,M
+    jobs = [AccountJob(leading_zero_account(tmp_path/'old'))]
+    for extra in (False,True):
+        for delay in (1,120000,600000):
+            p = Case()
+            p.extend()
+            p.items[0]['context']['coverage'][0]['end'] = T+2*S
+            p.notice('rule',T+2*S+delay,T,p.rules[0]['id'])
+            if extra:
+                p.ds.append(dict(p.ds[0],id='later',targetId=f'{T+S}:{T+2*S}',originalRelease=T+2*S,emittedAt=T+11*M))
+            jobs.append(ChainAccountJob(p.prepare(tmp_path/'gap')))
+    p = Case(2)
+    p.ds.pop()
+    p.change(T+2*S,maxMarkAgeMs=M)
+    p.slots[1].update(eligibleAt=T+12*M,support='missingWarmup')
+    p.x[0].update(usableAt=T+4*S,completionAt=T+4*S)
+    jobs.append(ChainAccountJob(p.prepare(tmp_path/'hold')))
+    p = Case()
+    jobs.append(ChainAccountJob(p.prepare(tmp_path/'good')))
+    p.request['evidence'] = {sha256(b'extra').hexdigest():b'extra'}
+    jobs.append(ChainAccountJob(p.prepare(tmp_path/'good')))
+    direct = run_jobs(jobs,workers=1)
+    spawned = run_jobs(iter(jobs),workers=2)
+    assert bounded_json(direct)==bounded_json(spawned)
+    assert [r['inputId'] for r in direct]==sorted(j.prepared.document()['inputId'] for j in jobs)
+    assert [r['bundleId'] for r in direct if r.get('bundleId') and r['completed']]==[j.admit()[1] for j in jobs[-2:]]
+    bad = [r for r in direct if not r['completed']]
+    assert len(bad)==7 and all(r['finalEquity'] is None for r in bad)
+    assert sorted(r['unavailable'][-1]['detectedAt'] for r in bad if r['unresolvedExposure'])==sorted(
+        [T+2*S+d for d in (1,120000,600000)]*2)
+    assert [r['states'][-1]['balance'] for r in bad if r['claims']]==[11000]

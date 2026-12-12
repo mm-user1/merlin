@@ -129,6 +129,18 @@ Unknown coverage, zero volume and ordinary covered-empty intervals remain
 distinct. Positive minute offsets carry the same sparse-opening assumption
 as v4.
 
+Chain preparation keeps connected schedule evidence through a binding
+closure or a displacing whole opening, even beyond the price cutoff.
+Only owners needed to prove an action are consumed for it. A predecessor
+retiring exactly at start supplies boundary proof if it delays activation.
+The first exposed piece of a split can lose support. An unannounced
+coverage gap has no publication time. A withdrawal can predate detection.
+
+At retirement, apply earned protection and support discoveries first.
+Resolve newly binding missed duties on a survivor before snapshot. Match
+overlapping closures once across successive views without a new whole
+opportunity. Keep the original bounds of each incurred miss.
+
 Complete each outgoing bucket under its outgoing rule first. At a continuing
 opening install the new mark and rule together. At snapshot, surviving signed
 quantity becomes one claim with the snapshot rule's frozen collateral and age
@@ -161,11 +173,23 @@ Original bundle, decision array, prepared document, result and decoded compact
 each have an 8 MiB ceiling. This is a per-document limit, with no promise of
 multi-year throughput or an IPC memory ceiling.
 
+Restoration checks schedule ownership, row dispositions and releases
+against retained facts. A fully retained target requires at least one
+usable observation across its spans. A clipped target can have none.
+The guard remains responsible for omitted history, the first release,
+date completeness and the establishment of a true anchor. Replay shares
+the evidence indexes, calendar geometry, witness and record helpers.
+It checks fills, decisions and accounting in a separate financial fold.
+
 The `moex.chain-result.v1` ledger records activations, history, fills, trades,
 claims, states, breaches, policy failures, coverage and loss witnesses.
 supportedThrough is the first loss clock or end. lastSupportedTime is the
 last prefix sample. Diagnostic facts freeze there. A proved claim can still
-reconcile after an age gap. Missing strategy history or disputed money can
+reconcile after an age gap. To prove final equity in that case, the claim
+must block trading through discharge exactly at end. During the hold,
+check ownership, waits and market support privately. Stop extending that
+proof at the first defeating gap or discharge. Keep checking consumed facts
+through their notice cutoffs. Missing strategy history or disputed money can
 leave finalEquity null. Only completed accounts have performance. The model
 omits slippage, exact broker cash transfers, intraday credits, funding costs,
 portfolio margin and broker-specific liquidation. No validated edge follows.

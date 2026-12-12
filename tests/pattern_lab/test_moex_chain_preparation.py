@@ -300,3 +300,111 @@ def test_first_active_warm_origin_and_empty_predecessor(tmp_path):
     p.bundle['priorSnapshotAt'] = T+S
     with pytest.raises(AccountError,match='predecessor'):
         p.prepare(tmp_path)
+
+
+@pytest.mark.parametrize('when,eligible',[(t,e) for t in (9,10,11) for e in (0,10,12)]+[(None,0),('B',0),('only',0)])
+def test_f6_start_boundary(tmp_path,when,eligible):
+    from moex_execution import execute_chain,validate_chain
+    p = Case(2)
+    start = p.request['start'] = T+2*S
+    p.ds.pop(0)
+    p.ds[0].update(targetId=f'{T+S}:{start}',originalRelease=start,emittedAt=start)
+    p.slots[1]['eligibleAt'] = T+eligible*M
+    if when=='only':
+        for seq in (p.slots,p.rules,p.x,p.items):
+            seq.pop(0)
+    elif when:
+        p.notice('roster',T+(11 if when=='B' else when)*M,T)
+        if when=='B':
+            p.bundle['amendments'][0]['seriesId'] = p.slots[1]['seriesId']
+    prepared = p.prepare(tmp_path)
+    doc = prepared.document()
+    assert len(doc['slices'])==len(doc['provenance']['readers'])==1
+    r = execute_chain(prepared)
+    if when=='only':
+        assert r['fills'][0]['time']==start and r['completed']
+    elif eligible or when is None:
+        assert r['completed'] and not r['fills']
+        assert r['dispositions'][0]['reason']==('inactiveSeries' if eligible==12 else 'preActivation')
+    else:
+        u, = r['unavailable']
+        early = when in (9,10)
+        assert u['seriesId']==p.slots[int(when=='B')]['seriesId']
+        assert (u['dependency'],u['start'],u['affectedPhase'])==('roster',start,'activation')
+        assert u['knownAt']==T+(when if early else 11)*M
+        assert (u['detectedAt'],u['detectedPhase'])==((start,'activation') if early else (T+11*M,'support'))
+        assert len(r['activations'])==int(not early) and not r['fills']
+        assert r['dispositions'][0]['reason']==('unavailablePrefix' if early else 'preActivation')
+        assert r['finalEquity'] is r['performance'] is None
+    assert validate_chain(prepared,r)
+
+
+def _fragment(mode):
+    p = Case(2)
+    p.retire(T+7*M)
+    p.ds.clear()
+    b = p.items[1]
+    b['rows'] = []
+    cov = b['context']['coverage']
+    whole = mode.startswith('whole_')
+    if whole:
+        p.slots[1]['eligibleAt'] = T+2*S
+    first = T+(2 if mode=='static2' else 1)*M
+    full = [phase(T,T+6*S)]
+    changes = [(first,True,full)]
+    if mode.startswith('static') or mode=='whole_static':
+        cov[0]['start'] = T+(15 if whole else 10)*M
+    if mode.startswith('close'):
+        cov[0]['start'] = T+2*S
+        cov.insert(0,dict(cov[0],start=T,end=T+8*M))
+        changes.append((T+int(mode[-1])*M,True,[phase(T,T+8*M),phase(T+8*M,T+2*S,False),phase(T+2*S,T+6*S)]))
+    if mode in ('removed4','removed6','restored','whole_removed','whole_restored'):
+        a,bound = (T+2*S,T+3*S) if whole else (T+7*M,T+2*S)
+        if mode!='removed6':
+            changes.append((T+4*M,False,[phase(T,a),phase(bound,T+6*S)]))
+        changes.append((T+6*M,False,[phase(T,a),phase(bound,T+4*S),phase(T+4*S,T+6*S,False)]))
+        if mode.endswith('restored'):
+            changes.append((a,True,full))
+    if mode=='wholeLater':
+        cov[0]['end'] = T+2*S
+    if mode.startswith('pre'):
+        changes = [(T-2*M,True,full)] if mode=='preWithdraw' else []
+        changes.append((T-M,False,[phase(T,T+2*M),phase(T+12*M,T+6*S)]))
+    p.items[1] = revisions(b,changes)
+    if mode.startswith('pre'):
+        p.items[1]['context']['calendar']['dates'][0]['revisions'][-1]['dateScope'] = None
+    return p
+
+
+@pytest.mark.parametrize('mode,detect,known',[
+    ('static1',7,None),('static2',7,None),('removed4',7,4),('removed6',7,6),
+    ('restored',None,None),('intact',None,None),('close8',None,None),('close9',8,None),
+    ('wholeLater',10,None),('whole_static',10,None),('whole_removed',10,4),
+    ('whole_restored',None,None),('whole_intact',None,None),('preStatic',7,None),('preWithdraw',7,-1)])
+def test_f7_fragment_witness(tmp_path,mode,detect,known):
+    from moex_execution import execute_chain,validate_chain,PreparedChain
+    from moex_execution.contracts import digest,economic,bounded_json
+    p = _fragment(mode)
+    prepared = p.prepare(tmp_path)
+    doc = prepared.document()
+    m = doc['slices'][1]
+    r = execute_chain(prepared)
+    if detect is None:
+        assert r['completed'] and not r['unavailable'] and m['calendarSupportLoss'] is None
+    else:
+        u, = r['unavailable']
+        anchor = T+(10 if detect==10 else 5)*M
+        at = T+detect*M
+        expected = T+known*M if known is not None else None
+        assert (u['detectedAt'],u['start'],u['end'],u['knownAt'])==(at,at,anchor+S,expected)
+        assert u['reason']=='unsupported'
+        assert m['calendarSupportLoss']==dict(bucket=anchor,reason=u['reason'],knownAt=expected)
+        if mode=='preStatic':
+            assert _fragment('preWithdraw').prepare(tmp_path/'other').document()['inputId']!=doc['inputId']
+        for field,bad in [('bucket',anchor+S),('knownAt',at+1),('reason','mixed')]:
+            altered = deepcopy(doc)
+            altered['slices'][1]['calendarSupportLoss'][field] = bad
+            altered['inputId'] = digest(economic(altered))
+            with pytest.raises(AccountError):
+                PreparedChain(bounded_json(altered))
+    assert not r['fills'] and validate_chain(prepared,r)

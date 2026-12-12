@@ -4,9 +4,9 @@ from collections import defaultdict
 
 from . import contracts as c
 from .chain_finance import schedule
-from .chain_contracts import prefix
+from .chain_contracts import prefix, required_piece
 from .schedule import encounters, scheduled_eligible, scheduled_runs, normalized
-from .execution import parts_at, frame_at, bucket_kind
+from .execution import parts_at, frame_at
 
 STEP = c.STEP
 
@@ -56,14 +56,16 @@ def duty_spans(windows, time):
             a = p['start']
             participants.add(p['seriesId'])
             while i+1 < len(spans) and spans[i+1]['state'] == 'closed' and spans[i+1]['start'] == p['end']:
+                essential = p['end']-a < c.DAY
                 i += 1
                 p = spans[i]
-                participants.add(p['seriesId'])
+                if essential:
+                    participants.add(p['seriesId'])
             edge = p['end']
             if edge-a >= c.DAY:
                 after = spans[i+1] if i+1 < len(spans) else None
                 reopen = edge if after and after['start'] == edge and scheduled_eligible(after) else None
-                result.append((dict(flatten=opening,start=a,reopen=reopen),tuple(sorted(participants))))
+                result.append((dict(flatten=opening,start=a,reopen=reopen),tuple(sorted(participants)),edge))
         else:
             opening = None
             participants.clear()
@@ -108,32 +110,19 @@ class Window:
             return closed_span(t,self.end,s), None, None
         frame = frame_at(self.data,t)
         bucket = t//STEP*STEP
-        a,b = max(bucket,self.begin),min(bucket+STEP,self.stop)
-        parts = parts_at(frame,a,b)
-        segment = next((p for p in parts if p['start'] <= t < p['end']),None)
-        split = b-a != STEP
-        if split:
-            if not segment:
-                kind = 'unknown'
-            elif segment['state'] == 'closed':
-                kind = 'closed'
-            elif segment['eligible'] and segment['state'] == 'covered':
-                kind = 'boundaryFragment'
-            else:
-                kind = 'unsupported'
-        else:
-            kind = bucket_kind(frame,bucket,self.rows.get(bucket))
+        kind,a,b,segment = required_piece(frame,t,self.begin,self.stop,self.rows.get(bucket))
         if kind not in ('covered','closed','boundaryFragment'):
             known = t if kind == 'zeroVolume' else None
-            if not split and kind != 'zeroVolume':
+            if kind != 'zeroVolume':
                 witness = self.data['calendarSupportLoss']
                 c.require(witness and (witness['bucket'],witness['reason']) == (bucket,kind), 'calendar evidence mismatch')
                 known = witness['knownAt']
                 c.require(known is None or known <= t, 'future loss publication')
-            elif split and self.data['assurance']['calendarMode'] == 'evidencedAnnouncements':
-                known = frame['knownAt']
             return None,None,dict(reason=kind,start=a,end=b,knownAt=known)
-        fact = dict(start=t,end=min(segment['end'],b),seriesId=self.sid,knownAt=frame['knownAt'],
+        # A continuous run can span many covered-empty bins. Rows, changes
+        # and the last structural split already have their own timeline clocks.
+        through = b if b-a != STEP else self.stop
+        fact = dict(start=t,end=min(segment['end'],through),seriesId=self.sid,knownAt=frame['knownAt'],
                     state=kind,eligible=kind == 'covered',tradingDate=segment['tradingDate'],
                     blockStart=segment['blockStart'])
         return fact, self.rows.get(t) if kind == 'covered' else None, None
@@ -173,6 +162,11 @@ class Timeline:
         self.windows = {}
         self.retiring = {}
         self.breaks = {}
+        self.duty_ids = {}
+        self.boundary = None
+        slots = doc['slots']
+        if len(slots) > 1 and slots[0]['snapshotAt'] == start and slots[1]['eligibleAt'] < start:
+            self.boundary = slots[0]['seriesId']
         self.snapshots = []
         rules, decisions = defaultdict(list), defaultdict(list)
         times = {start,end}
@@ -222,8 +216,27 @@ class Timeline:
         # Keep the as-of breaks, never a cross-product of copied price frames.
         self.changes = sorted({start,*self.revisions})
         size = 0
+        previous = []
+        prior_view = start
         for t in self.changes:
-            duties = duty_spans(self.windows.values(),t)
+            # Both views are ordered and disjoint. Consume a matched predecessor
+            # once, even if a revision splits one closure into two.
+            duties = []
+            view = duty_spans(self.windows.values(),t)
+            i = 0
+            for duty,owners,edge in view:
+                while i < len(previous) and previous[i][2] <= duty['start']:
+                    i += 1
+                key = (t,len(duties))
+                if i < len(previous) and previous[i][0]['start'] < edge:
+                    old = previous[i][0]
+                    opening = duty['flatten']
+                    if opening is None or opening == old['flatten'] or opening < prior_view:
+                        key = self.duty_ids[prior_view,old['start']]
+                    i += 1
+                self.duty_ids[t,duty['start']] = key
+                duties.append((duty,owners))
+            previous,prior_view = view,t
             size += sum(1+len(ids) for _,ids in duties)
             c.require(size <= c.MAX_ROWS, 'calendar join bound')
             self.breaks[t] = duties
@@ -234,6 +247,9 @@ class Timeline:
     def owner(self,t):
         i = bisect_right(self.snapshots,t)
         return self.retiring[self.snapshots[i]] if i < len(self.snapshots) else None
+
+    def duty_id(self,t,duty):
+        return self.duty_ids[self.changes[bisect_right(self.changes,t)-1],duty['start']]
 
     def geometry(self,t):
         duties = self.breaks[self.changes[bisect_right(self.changes,t)-1]]

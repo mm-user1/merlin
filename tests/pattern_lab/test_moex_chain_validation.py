@@ -216,3 +216,175 @@ def test_fixed_input_does_not_dispatch_executor(tmp_path,monkeypatch):
     result['resultId'] = digest(result)
     with pytest.raises(AccountError):
         validate_chain(prepared,result)
+
+
+@pytest.mark.parametrize('bad,reason',[
+    ('emptyOrigin','target observation'),('wrongBlock','row block'),('wrongRowOwner','row disposition'),
+    ('wrongTargetBlock','target membership'),('falseSchedule','schedule'),('sparse','target observation')])
+def test_f5_resealed_input(tmp_path,bad,reason):
+    p = _hour('sparse') if bad=='sparse' else Case()
+    prepared = p.prepare(tmp_path)
+    doc = PreparedChain(prepared.raw).document()
+    m = doc['slices'][0]
+    if bad in ('emptyOrigin','sparse'):
+        del m['rows'][0],m['frames'][0]['dispositions'][0]
+    elif bad=='wrongBlock':
+        m['rows'][1]['blockStart'] = T+2*S
+    elif bad=='wrongRowOwner':
+        m['rows'][1]['tradingDate'] = '2020-01-02'
+    elif bad=='wrongTargetBlock':
+        m['targets'][0]['spans'][0]['blockStart'] = T-S
+    else:
+        m['frames'][0]['schedule'][0]['eligible'] = False
+    doc['inputId'] = digest(economic(doc))
+    assert doc['sources']==prepared.document()['sources'] and doc['inputId']!=prepared.document()['inputId']
+    with pytest.raises(AccountError,match=reason):
+        PreparedChain(bounded_json(doc))
+
+
+def _hour(mode):
+    p = Case()
+    p.extend(13)
+    p.request['timeframeMinutes'] = 60
+    p.ds[0].update(originalRelease=T+60*M,emittedAt=T+60*M,targetId=f'{T}:{T+60*M}')
+    ctx = p.items[0]['context']
+    rev = ctx['calendar']['dates'][0]['revisions'][0]
+    for part in (rev['components'][0],rev['dateScope'],ctx['coverage'][0]):
+        part['end'] = T+65*M
+    ctx['assurance']['requestEnd'] = T+65*M
+    del p.rows[1:]
+    if mode=='crossing':
+        p.slots[0]['eligibleAt'] = T+2*M
+    if mode=='clippedAnchor':
+        rev['components'][0]['start'] = rev['dateScope']['start'] = p.rows[0]['blockStart'] = T-60*M
+    if mode=='zeroSignal':
+        p.rows[0]['volumeContracts'] = 0
+        for key in p.rows[0]:
+            if 'positive' in key.lower():
+                p.rows[0][key] = None
+    return p
+
+
+@pytest.mark.parametrize('mode',['sparse','crossing','clippedAnchor','zeroSignal','warm','retired','quarantined','absentRaw'])
+def test_f5_retained_scope(tmp_path,mode):
+    from ._moex_chain import phase,revisions
+    from moex_execution import execute_chain
+    p = Case()
+    if mode=='absentRaw':
+        p.rows.pop(0)
+        with pytest.raises(AccountError,match='unknown or duplicate release'):
+            p.prepare(tmp_path)
+        return
+    if mode=='warm':
+        p.request['start'] = T+S
+        p.ds[0].update(originalRelease=T+6*M,emittedAt=T+6*M)
+    elif mode=='retired':
+        p = Case(2)
+        p.retire(T+7*M)
+        p.ds.pop()
+        p.ds[0].update(targetId=f'{T+S}:{T+2*S}',originalRelease=T+2*S,emittedAt=T+2*S)
+    elif mode=='quarantined':
+        p.ds.clear()
+        for row in p.rows:
+            row['blockStart'] = T+2*M
+        p.items[0] = revisions(p.items[0],[(T,True,[phase(T,T+2*M,False),phase(T+2*M,T+6*S)])])
+    else:
+        p = _hour(mode)
+    prepared = p.prepare(tmp_path)
+    m = PreparedChain(prepared.raw).document()['slices'][0]
+    r = execute_chain(prepared)
+    if mode=='quarantined':
+        assert m['frames'][0]['dispositions'][0]['status']=='eligibilityBoundary'
+    elif mode=='zeroSignal':
+        assert m['targets'] and r['unavailable'][0]['reason']=='zeroVolume'
+    elif mode=='retired':
+        assert m['readEnd']==T+2*S and m['frames'][0]['segments'][-1]['end']==T+7*M
+        assert r['dispositions'][0]['reason']=='retired' and not r['fills']
+    elif mode=='crossing':
+        assert not m['rows'] and r['dispositions'][0]['reason']=='preActivation'
+    else:
+        assert len(m['rows'])==1 and r['completed']
+    assert validate_chain(prepared,r)
+
+
+def test_f5_daily_history(tmp_path):
+    from ._moex_chain import phase,revisions
+    frames = []
+    for mode in ('onTime','delayed','rescinded'):
+        p = Case()
+        p.request['timeframeMinutes'] = 1440
+        p.ds[0].update(originalRelease=T+8*M,emittedAt=T+8*M)
+        del p.rows[1:]
+        hours = [phase(T,T+S),phase(T+S,T+6*S,False)]
+        p.items[0] = revisions(p.items[0],[(T,mode!='delayed',hours),(T+7*M,mode!='rescinded',hours)])
+        m = p.prepare(tmp_path/mode).document()['slices'][0]
+        frames.append(m['frames'])
+        target, = m['targets']
+        assert target['availableAt']==T+(7 if mode=='delayed' else 5)*M
+        assert bool(target['contradiction'])==(mode=='rescinded')
+        assert p.run(tmp_path/mode)['completed']==(mode!='rescinded')
+    assert frames[0]==frames[1]==frames[2]
+
+
+@pytest.mark.parametrize('fault',['exit','duplicate','collapsed','phase','hidden','misdated','amount','owner'])
+def test_f12346_fixed_pair(tmp_path,monkeypatch,fault):
+    from ._moex_chain import phase,revisions
+    from moex_execution import execute_chain,chain_execution
+    p = Case(2)
+    if fault in ('exit','duplicate','collapsed','phase'):
+        p = break_case(20,10,1440)
+        if fault=='collapsed':
+            p.rows.pop(2)
+            p.slots[1].update(lastTradeEnd=T+2891*M,snapshotAt=T+2891*M)
+            p.items[1] = revisions(p.items[1],[(T,True,[phase(T,T+2*S),phase(T+2*S,T+1450*M,False),
+                phase(T+1450*M,T+1451*M),phase(T+1451*M,T+2891*M,False)])])
+            ctx = p.items[1]['context']
+            ctx['calendar']['dates'][0]['revisions'][0]['dateScope']['end'] = T+2891*M
+            ctx['coverage'][0]['end'] = ctx['assurance']['requestEnd'] = T+2891*M
+        if fault=='exit':
+            p = break_case(1440)
+    elif fault=='amount':
+        p.ds.pop()
+        p.change(T+2*S,maxMarkAgeMs=M)
+        p.slots[1].update(eligibleAt=T+12*M,support='missingSeries')
+        p.x[0].update(usableAt=T+4*S,completionAt=T+4*S)
+    elif fault=='owner':
+        p.request['start'] = T+2*S
+        p.ds.clear()
+        p.notice('roster',T+11*M,T)
+    else:
+        p = Case()
+        p.extend()
+        p.items[0]['context']['coverage'][0]['end'] = T+2*S
+        p.notice('rule',T+12*M,T,p.rules[0]['id'])
+    prepared = p.prepare(tmp_path)
+    result = execute_chain(prepared)
+    alt = deepcopy(result)
+    if fault=='exit':
+        alt = execute_chain(break_case(20).prepare(tmp_path/'other'))
+        assert result['trades'][0]['reasons']==['longBreak'] and alt['claims']
+    elif fault=='duplicate':
+        alt['policyFailures'].append(deepcopy(alt['policyFailures'][0]))
+    elif fault=='collapsed':
+        assert len(alt['policyFailures'])==2
+        alt['policyFailures'].pop()
+    elif fault=='phase':
+        alt['policyFailures'][0]['phase'] = 'incoming'
+    elif fault=='amount':
+        p.slots[1]['support']='present'
+        alt = execute_chain(p.prepare(tmp_path/'other'))
+        assert result['finalEquity'] is None and alt['finalEquity']==11000
+    elif fault=='hidden':
+        assert alt['unavailable'].pop()['reason']=='contraryNotice'
+    elif fault=='misdated':
+        alt['unavailable'][-1].update(start=T+S+1,end=T+S+1)
+    else:
+        alt['unavailable'][0]['seriesId'] = p.slots[1]['seriesId']
+    alt.update(inputId=result['inputId'],bundleId=result['bundleId'])
+    alt.pop('resultId')
+    alt['resultId'] = digest(alt)
+    assert alt!=result
+    monkeypatch.setattr(chain_execution._Account,'run',lambda self:pytest.fail('executor called'))
+    assert validate_chain(prepared,decode(*encode(result)))
+    with pytest.raises(AccountError,match='required fill' if fault=='exit' else 'replay'):
+        validate_chain(prepared,decode(*encode(alt)))
