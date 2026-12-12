@@ -284,7 +284,7 @@ def overlaps(left, right):
     return any(a < y and x < b for a,b,_ in left for x,y,_ in right)
 
 
-def evaluate(rows, context, *, start, end, warmupStart, timeframeMinutes, strict=True, releaseEvidence=None):
+def evaluate(rows, context, *, start, end, warmupStart, timeframeMinutes, strict=True, releaseEvidence=None, noticeEnd=None):
     """Evaluate simultaneous notices, then releases; bind these same scoped facts."""
     import numpy as np
     timeframe = timeframeMinutes
@@ -301,14 +301,19 @@ def evaluate(rows, context, *, start, end, warmupStart, timeframeMinutes, strict
                 'bounded release evidence requested')
         require(all(type(k) is str and len(k)<=64 and v is None for k,v in releaseEvidence.items()),
                 'empty canonical origin slots required')
+    # Later announcements may withdraw an already released origin. Keep the
+    # candidate and price interval fixed even when following those notices.
+    horizon = end if noticeEnd is None else noticeEnd
+    integer(horizon, "notice horizon")
+    require(end <= horizon and (horizon-warmupStart)//STEP <= MAX_ROWS, "notice bounds")
     evidence_bytes=0
     days = context["calendar"]["dates"]
     relevant = {d["tradingDate"] for d in days if any(
         date_applies(r,warmupStart,end) if timeframe == 1440 else
         any(p["start"] < end and warmupStart < p["end"] for p in r["components"])
-        for r in known_revisions(d,end))}
+        for r in known_revisions(d,horizon))}
     relevant.update(rows["tradingDate"].tolist())
-    clocks = sorted({0, *(r["knownAt"] or 0 for d in days for r in known_revisions(d,end))})
+    clocks = sorted({0, *(r["knownAt"] or 0 for d in days for r in known_revisions(d,horizon))})
     emitted, released, history, exclusions, errors = [], [], [], set(), set()
     released_set = set()
     stamps = rows["timestamp"].to_numpy()
@@ -322,7 +327,7 @@ def evaluate(rows, context, *, start, end, warmupStart, timeframeMinutes, strict
         if facts != previous:
             history.append(dict(knownAt=clock, dates=facts))
             previous = facts
-        next_clock = clocks[i+1] if i+1 < len(clocks) else end+1
+        next_clock = clocks[i+1] if i+1 < len(clocks) else horizon+1
         defs, local_exclusions = candidates(state,timeframe,warmupStart,end)
         definitions = set(defs)
         # A single snapshot with disjoint candidate envelopes cannot replace an
@@ -357,13 +362,13 @@ def evaluate(rows, context, *, start, end, warmupStart, timeframeMinutes, strict
                 errors.add("calendarRevisionConflict")
                 key=str(old[1])+':'+str(old[2])
                 fact=releaseEvidence.get(key) if releaseEvidence is not None else None
-                if fact is not None and fact['contradiction'] is None and clock<end:
+                if fact is not None and fact['contradiction'] is None and clock<horizon:
                     fact['contradiction']=dict(knownAt=clock,start=old[1],end=old[2],
                         reason='definitionChanged' if old not in definitions else 'constituentsUnsupported')
         for candidate in ordered_defs:
             day,a,b,spans = candidate
             release = max(b,clock)
-            if candidate in released_set or release >= next_clock or release > end:
+            if candidate in released_set or release >= next_clock or release > horizon:
                 continue
             if a < warmupStart or b > end:
                 exclusions.add("incompleteInputs")
@@ -390,7 +395,7 @@ def evaluate(rows, context, *, start, end, warmupStart, timeframeMinutes, strict
             released.append(candidate)
             released_set.add(candidate)
             key=str(a)+':'+str(b)
-            if releaseEvidence is not None and key in releaseEvidence and release<end:
+            if releaseEvidence is not None and key in releaseEvidence and release<horizon:
                 # Bound the copied constituent list before allocating it. The
                 # fixed reserve covers scalar fields and a future contradiction.
                 cost=512

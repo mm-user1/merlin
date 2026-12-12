@@ -1,9 +1,180 @@
-# Single-series MXI research accounts
+# Dated MOEX research accounts
 
-This separate API executes one dated MOEX MXI series in RUB. It does not admit
-MOEX into Configuration Study, Strategy Screen, old crypto accounts or their
-reports. `src/moex_execution` contains the exact financial contract, executor and
-independent saved-ledger validator; this adapter handles guarded pack preparation
+The dedicated Python API supports a single pre-expiry MXI account (v4) and a
+fixed-RUB chain for one family at a time (chain v1). Both use the guarded v3
+market reader and the existing one/two-worker path. Configuration Study,
+Strategy Screen, crypto accounts and reports keep their own admission rules.
+
+## Fixed-RUB chains
+
+Run a bounded offline example from a script in the repository root. Supply a
+new absent path in external task-owned scratch. [chain_example.py](chain_example.py)
+contains the complete request and three constructed Si records.
+
+```python
+from tools.pattern_lab.moex_accounts import prepare_chain, ChainAccountJob, run_jobs
+from tools.pattern_lab.moex_accounts.chain_example import scenario
+from tools.pattern_lab.configuration_study.codec import encode, decode
+from data_provider.moex_publication import publish_pack
+from moex_execution import execute_chain, validate_chain
+
+def run(root):
+    records, request = scenario()
+    publish_pack(root, records, provenance=['constructed example'])
+    chain = prepare_chain(root, **request)
+    result = run_jobs([ChainAccountJob(chain)], workers=2)[0]
+    assert result == execute_chain(chain)
+    assert validate_chain(chain, decode(*encode(result)))
+    return result['finalEquity']
+
+if __name__ == '__main__':
+    import sys
+    print(run(sys.argv[1]))
+```
+
+The example enters one contract at 100 and settles at 110. The next two
+contracts each open and settle at 1,000. With an explicit zero-fee scenario
+the initial 10,000 kopecks become 11,000. No PnL arises between contracts.
+The clocks, grid assumptions, decisions, rows and successor series are
+constructed. Each stage begins flat. There is no automatic rollover or signal.
+
+### Supply explicit inputs
+
+Call `prepare_chain(root, *, start, end, timeframeMinutes, policy, bundle,
+decisions, evidence)`. Time is UTC epoch milliseconds. Align start, end and
+each warmupStart to 5m. The half-open stage uses a positive duration and 5,
+60, 120, 240 or 1440 minute targets. Policy has integer kopeck capital and
+reserve, plus a reduced risk fraction with numerator and denominator. Decision
+fields match the single-series example below with an additional instrumentId.
+Supply decimal band and bracket prices, a unique ID, a real released target
+and the actual originalRelease and emittedAt. One emission per series per
+clock and one decision per series per target. Signal logic is external.
+
+The closed `moex.fixed-rub.v1` bundle includes family, priorSnapshotAt,
+slots, rules, expiries, amendments and selections. See the [complete literal
+scenario](chain_example.py) and [financial admission](../../../src/moex_execution/chain_finance.py).
+All margins and fees are explicit hypothetical costs in kopecks. Keep the
+financial bundle and evidence outside the managed pack.
+
+* Use 1 to 1,024 dated slots in strict snapshot order. Include the immediate
+  predecessor if its snapshot is exactly start. A null priorSnapshotAt
+  asserts the beginning of the roster. Otherwise supply the preceding
+  snapshot strictly before start. Each slot binds dated ID and exact SECID,
+  listing and maturity, knownAt, eligibleAt, lastTradeEnd, snapshotAt,
+  grid, authority, refs, warmupStart, readiness, restrictions and support.
+  Support is present, missingSeries or missingWarmup. The last retains actual
+  calendar evidence. A declared present member must pass guarded verification.
+* Define each feature by unique feature name, seedAt and positive lookback.
+  Ordered complete releases from that series alone count toward readiness.
+  An older origin cannot become eligible through delayed delivery. Only a
+  series active strictly before start can trade on a warmed prior target.
+  Switches require a fresh whole origin beginning at or after activation.
+  A contradicted consumed seed or decision origin stops the account at
+  discovery or first use, including a zero-size attempt.
+* Each scenario rule has a unique ID and seriesId, aligned effectiveAt,
+  knownAt no later than effectiveAt, attribution, side-specific initial and
+  maintenance margins, maxMarkAgeMs and five charges. For entry, ordinary,
+  liquidation, synthetic and expiry supply fixed, rateNumerator,
+  rateDenominator and aggregation (perOrder or perContract). A positive
+  proportional charge rounds to nearest kopeck with ties upward at the
+  declared aggregation level. Expiry accepts only a zero proportional rate.
+  It posts the fixed charge once at retirement.
+* Provide one expiry for each in-period retirement, including at end.
+  Supply finalToken, observedAt, usableAt, completionAt, priceAuthority,
+  useAuthority, completionAuthority, priceRefs and completionRefs. Use null
+  fields and empty references for absent facts. A price needs both clocks.
+  Facts later than end cannot fund an account. Synthetic facts use scenario
+  authority and empty references. Contrary amendments identify seriesId,
+  kind (roster, rule, price or completion), ruleId or null, discoveredAt,
+  affectedAt and refs. A disputed used dependency retains its first use.
+* Evidence is a dictionary of lowercase SHA-256 to immutable bytes. Up to 64
+  bodies, 1 byte to 1 MiB each, 8 MiB total. Every digest is checked. Supply
+  empty evidence and selections for an entirely synthetic scenario.
+
+| Family | Scenario tick | Multiplier | Kopecks per tick | September 17, 2026 final | Publication MSK | Snapshot MSK |
+| --- | ---: | ---: | ---: | --- | --- | --- |
+| MXI | 0.05 | 10 | 50 | MMU6 2257.93 | 16:22:42 | 19:00 |
+| CR | 0.001 | 1,000 | 100 | CRU6 12.5876 | 13:05:29 | 14:00 |
+| Si | 1 | 1 | 100 | SiU6 84509 | 18:32:55 | 19:00 |
+
+Only those three dated observations support reconstructed slots. The
+sep2026-v1 selections bind exact card, RFUD SETTLEPRICE history and the
+specific execution price in the archived announcement by digest, dated
+series, field, recordKey and ID. The card supplies the slot reference,
+history and notice supply the price references, and the card is referenced
+for the reconstructed completion. Only the exact published token has
+sourceBacked authority. Usability assumes zero additional publication
+latency. Completion at September 18 00:30 MSK is a conditional reconstructed
+upper bound under normal uninterrupted processing. Neither assumption
+establishes actual client receipt. The grids, eligibility, constructed
+trades, successors, charges and margins do not certify historical execution.
+March 2023 observations are arithmetic controls only. BR and FX are excluded.
+
+### Execution and evidence
+
+At emission, freeze the largest whole quantity meeting both the risk budget
+and the funding requirement. Worst stop distance across the band, maximum
+entry charge and ordinary stop charge consume the budget. Reserve, initial
+margin and maximum entry charge consume funding capacity. At the first
+positive opening of the first eligible block recheck price, fees and
+affordability without resizing. A covered empty block can expire the order.
+A supported replacement cancels an earlier order even when its size is zero.
+
+Only whole, positive-volume, owned buckets can execute. A structural split
+can be skipped while flat. A held path with potential price contact, or an
+eligible attempt requiring that opening, loses support. Explicit adjacent
+closures across owners count toward the 24-hour duty. Eligible pieces
+cannot join across a switch. A late revision cannot erase an incurred miss.
+Unknown coverage, zero volume and ordinary covered-empty intervals remain
+distinct. Positive minute offsets carry the same sparse-opening assumption
+as v4.
+
+Complete each outgoing bucket under its outgoing rule first. At a continuing
+opening install the new mark and rule together. At snapshot, surviving signed
+quantity becomes one claim with the snapshot rule's frozen collateral and age
+limit. A published final can be off the order grid. Each endpoint times
+multiplier times 100 must independently be exact whole kopecks. Gross equals
+signed quantity times the difference from the original entry. Si already
+incorporates the lot. There is no second variation-margin credit. Completion
+and price are used independently. Book gross and release collateral together
+only when both are usable, retaining separate exit and recognition times.
+The successor can activate while funds remain blocked. An earlier signal
+stays stale after discharge. Carry is valid through source plus maxMarkAgeMs
+inclusive. A usable simultaneous replacement prevents an age gap.
+
+Supported equity at or below zero or below maintenance latches failure and
+requires full liquidation at the next admissible opening. A claim cannot
+be sold. Keep failure, policy misses and unavailability separate. At end,
+honor outgoing protection, snapshot and due claim facts, then synthetically
+close only a remaining supported future with the outgoing tariff. No new
+opening or successor is admitted at end. A pending claim stays pending.
+
+PreparedChain owns canonical `moex.chain-input.v1` bytes. Its economic inputId
+binds projected dependencies and fixed implementation sources. Provenance
+bundleId binds the complete input bundle, sorted evidence digests, generation
+and ordered reader bindings. Changed unused evidence can therefore change
+bundleId and resultId alone. An internal digest cannot establish authenticity.
+Pin the trusted pair externally or prepare again from trusted originals.
+Jobs bind route, ordinal and the identity pair and remain stable among equal
+inputIds. The existing compact codec is followed by independent replay.
+Original bundle, decision array, prepared document, result and decoded compact
+each have an 8 MiB ceiling. This is a per-document limit, with no promise of
+multi-year throughput or an IPC memory ceiling.
+
+The `moex.chain-result.v1` ledger records activations, history, fills, trades,
+claims, states, breaches, policy failures, coverage and loss witnesses.
+supportedThrough is the first loss clock or end. lastSupportedTime is the
+last prefix sample. Diagnostic facts freeze there. A proved claim can still
+reconcile after an age gap. Missing strategy history or disputed money can
+leave finalEquity null. Only completed accounts have performance. The model
+omits slippage, exact broker cash transfers, intraday credits, funding costs,
+portfolio margin and broker-specific liquidation. No validated edge follows.
+
+## Single-series MXI research accounts
+
+This API executes one dated MOEX MXI series in RUB. The package
+`src/moex_execution` contains the exact financial contract, executor and
+independent saved-ledger validator. This adapter handles guarded pack preparation
 and the existing worker pool. No broker cash settlement or live trading is modeled.
 
 ## Python API and offline example
@@ -29,9 +200,9 @@ Put spawned calls under `if __name__ == '__main__':` on Windows. The direct pure
 call is `execute(account)`; the typed job calls both execution and validation.
 `run_jobs` accepts one or two workers, lazily admits inputs before submitting,
 keeps at most two submitted/running/undrained jobs, and sorts results by input ID.
-Repeated valid jobs are legal and stable in input order within equal IDs. Every
-item, including `None`, is admitted as an exact `AccountJob`/`PreparedAccount`
-before calling supplied methods or serializing; exhaustion is `StopIteration`.
+Repeated valid jobs are legal and stable in input order within equal IDs. Admission requires exact `AccountJob`/`PreparedAccount` or
+`ChainAccountJob`/`PreparedChain` pairs before invoking supplied methods or
+serializing. `None` is invalid. Exhaustion is `StopIteration`.
 Direct, batch and worker entry points re-admit canonical owned bytes.
 The existing pool owns native-thread limits and teardown. No custom extensions
 are needed. Generic codec integrity is separate from independent financial

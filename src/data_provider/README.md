@@ -88,7 +88,7 @@ offline compatibility rules belong to the
 This separate reader handles dated RFUD futures prices for MXI/CR/Si/BR,
 not financial execution. It stays offline and does not infer historical completeness,
 create continuous contracts or dispatch through the legacy crypto APIs. Current
-Merlin, Strategy Lab and Pattern Lab study/account routes reject its manifest with
+Merlin, Strategy Lab and legacy Pattern Lab study/account routes reject its manifest with
 `unsupported_market`, including mixed legacy/MOEX headers. Crypto preserves ordinary
 unknown extension keys, including nonstring values: only `market="moexFutures"`
 or a string schema beginning `merlin.moex-market-pack.` invokes that reserved guard.
@@ -228,8 +228,13 @@ storage never pass through a floating intermediate, including counts above 2^53
 and at the int64 maximum.
 
 Five-minute and derived signal bars remain observational and keep their original
-columns and release semantics. Only MOEX v4 account preparation projects positive
-support into executable ticks/offsets. The proxy is neither tick data nor a claim
+columns and release semantics. The dedicated [MOEX accounts](../../tools/pattern_lab/moex_accounts/README.md)
+project positive support into executable ticks and offsets for both single-series
+v4 and chain v1. The guarded `execution_context` accepts an optional `noticeEnd`
+for the chain route. It retains releases and subsequent contradictions strictly
+before that clock while bounding candidates and price reads by `end`. Omitting
+it retains the original exclusive `end` cutoff. Reader identity stays bound to
+the ordinary bounded slice. Generation provenance also binds later notices. The proxy is neither tick data nor a claim
 of guaranteed liquidity or a known intraminute path. Zero-volume off-tick quotes
 are preserved as observations without being converted to executable ticks.
 

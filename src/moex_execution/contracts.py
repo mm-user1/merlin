@@ -133,45 +133,8 @@ def implementation():
 def economic(value):return {k:v for k,v in value.items() if k not in ('inputId','provenance')}
 
 
-def admit(value):
-    version(value,SCHEMA)
-    closed(value,'schema instrument period capital reserve risk rows frames targets decisions rules restrictions assurance sources provenance inputId calendarSupportLoss','prepared account')
-    sha256(value['inputId'],'input identity')
-    require(type(value['sources']) is dict,'source inventory')
-    require(value['sources']==implementation(),'required implementation source inventory mismatch')
-    i=value['instrument'];closed(i,'id family currency listing maturity supportedUntil attribution tick multiplier tickValue','instrument')
-    require(i['family']=='MXI' and i['currency']=='RUB','only dated MXI RUB supported')
-    for k in ('id','listing','maturity','attribution'):text(i[k],k)
-    sha256(i['id'],'dated identity')
-    try:
-        listing=date.fromisoformat(i['listing']);maturity=date.fromisoformat(i['maturity'])
-    except (TypeError,ValueError) as exc:raise AccountError('dated instrument boundaries') from exc
-    require(listing<maturity,'dated instrument order')
-    integer(i['supportedUntil'],'supported last-trading boundary')
-    require(decimal(i['tick'])>0 and decimal(i['multiplier'])>0,'positive units')
-    require(Fraction(decimal(i['tick']))*Fraction(decimal(i['multiplier']))*100==i['tickValue'],'tick value exact kopecks')
-    integer(i['tickValue'],'tick value',1,10**18)
-    p=value['period'];closed(p,'start end warmupStart','period')
-    for n in p:integer(p[n],n);require(p[n]%STEP==0,'aligned period')
-    require(p['warmupStart']<=p['start']<p['end']<i['supportedUntil'],'unsupported expiry boundary or period')
-    listing_ms=int(datetime.combine(listing,datetime.min.time(),timezone.utc).timestamp()*1000)
-    maturity_end=int(datetime.combine(maturity+timedelta(days=1),datetime.min.time(),timezone.utc).timestamp()*1000)
-    require(p['warmupStart']>=listing_ms and i['supportedUntil']<=maturity_end,'dated card/supported interval disagreement')
-    require((p['end']-p['warmupStart'])//STEP<=MAX_ROWS,'account interval cap')
+def market_fields(value,p,i):
     loss=value['calendarSupportLoss']
-    if loss is not None:
-        closed(loss,'bucket reason knownAt','calendar support loss')
-        integer(loss['bucket'],'support bucket')
-        require(loss['bucket']%STEP==0 and loss['bucket']<p['end'] and loss['bucket']+STEP>p['start'],'support bucket bounds')
-        require(loss['reason'] in CALENDAR_LOSSES,'direct calendar loss category')
-        optional_integer(loss['knownAt'],'support publication')
-        require(loss['knownAt'] is None or loss['knownAt']<p['end'],'exclusive support publication')
-    integer(value['capital'],'capital',1,10**18);integer(value['reserve'],'reserve',0,10**18)
-    risk=value['risk'];closed(risk,'numerator denominator','risk')
-    integer(risk['numerator'],'risk numerator',1,10**9);integer(risk['denominator'],'risk denominator',1,10**9)
-    require(risk['numerator']<=risk['denominator'],'risk fraction')
-    for key,cap in (('rows',MAX_ROWS),('targets',MAX_ROWS),('decisions',MAX_ROWS),('rules',100000),('restrictions',100000),('frames',100000)):
-        require(type(value[key]) is list and len(value[key])<=cap,key+' count bound')
     stamps=[]
     for r in value['rows']:
         closed(r,'time end open high low close volume firstOffset lastOffset tradingDate blockStart','observation')
@@ -224,16 +187,6 @@ def admit(value):
         integer(d['maxHoldingMs'],'holding limit',1);require(d['emittedAt']>=p['warmupStart'],'emission before prepared warmup')
     require([d['emittedAt'] for d in value['decisions']]==sorted(emissions),'decision ordering')
     clocks=[]
-    for r in value['rules']:
-        closed(r,'effectiveAt knownAt longInitial shortInitial longMaintenance shortMaintenance fee attribution kind','financial rule')
-        integer(r['effectiveAt'],'effective time');integer(r['knownAt'],'known time')
-        require(r['effectiveAt']%STEP==0 and r['knownAt']<=r['effectiveAt'],'unsupported late/nonaligned financial rule')
-        text(r['attribution'],'rule attribution');require(r['kind'] in ('scenario','historical'),'rule kind')
-        for side in ('long','short'):
-            integer(r[side+'Initial'],'initial margin',1,10**18);integer(r[side+'Maintenance'],'maintenance',0,r[side+'Initial'])
-        integer(r['fee'],'fee',0,10**18);clocks.append(r['effectiveAt'])
-    require(clocks==sorted(set(clocks)),'conflicting financial schedules')
-    clocks=[]
     for frame in value['frames']:
         closed(frame,'knownAt segments schedule dispositions','calendar frame');integer(frame['knownAt'],'frame clock');clocks.append(frame['knownAt'])
         require(frame['knownAt']<p['end'],'exclusive calendar cutoff')
@@ -263,12 +216,69 @@ def admit(value):
     text(a['provider'],'provider');text(a['omissionAssumption'],'omission assumption')
     for r in value['restrictions']:
         restriction(r);require(r['start']<p['end'] and r['end']>p['start'] and r['knownAt']<p['end'],'unscoped restriction')
-    provenance=value['provenance'];closed(provenance,'readerIdentity generationId cardFinancial timeframeMinutes coverageSourceRefs excludedRestrictions','provenance')
-    sha256(provenance['readerIdentity'],'reader identity');sha256(provenance['generationId'],'generation identity')
-    integer(provenance['timeframeMinutes'],'provenance timeframe');require(provenance['timeframeMinutes'] in (5,60,120,240,1440),'provenance timeframe')
+    return targets
+
+
+def reader_fields(provenance):
     financial=provenance['cardFinancial'];closed(financial,'availability references','card financial')
     require(financial['availability'] in ('unavailable','referenceOnly'),'card financial availability');references(financial['references'],'financial references',64,0)
     references(provenance['coverageSourceRefs'],'coverage sources',128)
+
+
+def admit(value):
+    version(value,SCHEMA)
+    closed(value,'schema instrument period capital reserve risk rows frames targets decisions rules restrictions assurance sources provenance inputId calendarSupportLoss','prepared account')
+    sha256(value['inputId'],'input identity')
+    require(type(value['sources']) is dict,'source inventory')
+    require(value['sources']==implementation(),'required implementation source inventory mismatch')
+    i=value['instrument'];closed(i,'id family currency listing maturity supportedUntil attribution tick multiplier tickValue','instrument')
+    require(i['family']=='MXI' and i['currency']=='RUB','only dated MXI RUB supported')
+    for k in ('id','listing','maturity','attribution'):text(i[k],k)
+    sha256(i['id'],'dated identity')
+    try:
+        listing=date.fromisoformat(i['listing']);maturity=date.fromisoformat(i['maturity'])
+    except (TypeError,ValueError) as exc:raise AccountError('dated instrument boundaries') from exc
+    require(listing<maturity,'dated instrument order')
+    integer(i['supportedUntil'],'supported last-trading boundary')
+    require(decimal(i['tick'])>0 and decimal(i['multiplier'])>0,'positive units')
+    require(Fraction(decimal(i['tick']))*Fraction(decimal(i['multiplier']))*100==i['tickValue'],'tick value exact kopecks')
+    integer(i['tickValue'],'tick value',1,10**18)
+    p=value['period'];closed(p,'start end warmupStart','period')
+    for n in p:integer(p[n],n);require(p[n]%STEP==0,'aligned period')
+    require(p['warmupStart']<=p['start']<p['end']<i['supportedUntil'],'unsupported expiry boundary or period')
+    listing_ms=int(datetime.combine(listing,datetime.min.time(),timezone.utc).timestamp()*1000)
+    maturity_end=int(datetime.combine(maturity+timedelta(days=1),datetime.min.time(),timezone.utc).timestamp()*1000)
+    require(p['warmupStart']>=listing_ms and i['supportedUntil']<=maturity_end,'dated card/supported interval disagreement')
+    require((p['end']-p['warmupStart'])//STEP<=MAX_ROWS,'account interval cap')
+    loss=value['calendarSupportLoss']
+    if loss is not None:
+        closed(loss,'bucket reason knownAt','calendar support loss')
+        integer(loss['bucket'],'support bucket')
+        require(loss['bucket']%STEP==0 and loss['bucket']<p['end'] and loss['bucket']+STEP>p['start'],'support bucket bounds')
+        require(loss['reason'] in CALENDAR_LOSSES,'direct calendar loss category')
+        optional_integer(loss['knownAt'],'support publication')
+        require(loss['knownAt'] is None or loss['knownAt']<p['end'],'exclusive support publication')
+    integer(value['capital'],'capital',1,10**18);integer(value['reserve'],'reserve',0,10**18)
+    risk=value['risk'];closed(risk,'numerator denominator','risk')
+    integer(risk['numerator'],'risk numerator',1,10**9);integer(risk['denominator'],'risk denominator',1,10**9)
+    require(risk['numerator']<=risk['denominator'],'risk fraction')
+    for key,cap in (('rows',MAX_ROWS),('targets',MAX_ROWS),('decisions',MAX_ROWS),('rules',100000),('restrictions',100000),('frames',100000)):
+        require(type(value[key]) is list and len(value[key])<=cap,key+' count bound')
+    targets=market_fields(value,p,i)
+    clocks=[]
+    for r in value['rules']:
+        closed(r,'effectiveAt knownAt longInitial shortInitial longMaintenance shortMaintenance fee attribution kind','financial rule')
+        integer(r['effectiveAt'],'effective time');integer(r['knownAt'],'known time')
+        require(r['effectiveAt']%STEP==0 and r['knownAt']<=r['effectiveAt'],'unsupported late/nonaligned financial rule')
+        text(r['attribution'],'rule attribution');require(r['kind'] in ('scenario','historical'),'rule kind')
+        for side in ('long','short'):
+            integer(r[side+'Initial'],'initial margin',1,10**18);integer(r[side+'Maintenance'],'maintenance',0,r[side+'Initial'])
+        integer(r['fee'],'fee',0,10**18);clocks.append(r['effectiveAt'])
+    require(clocks==sorted(set(clocks)),'conflicting financial schedules')
+    provenance=value['provenance'];closed(provenance,'readerIdentity generationId cardFinancial timeframeMinutes coverageSourceRefs excludedRestrictions','provenance')
+    sha256(provenance['readerIdentity'],'reader identity');sha256(provenance['generationId'],'generation identity')
+    integer(provenance['timeframeMinutes'],'provenance timeframe');require(provenance['timeframeMinutes'] in (5,60,120,240,1440),'provenance timeframe')
+    reader_fields(provenance)
     for r in sequence(provenance['excludedRestrictions'],'excluded restrictions',100000):
         restriction(r);require(not (r['start']<p['end'] and r['end']>p['start'] and r['knownAt']<p['end']),'included restriction in provenance')
     require(set(targets)=={d['targetId'] for d in value['decisions']},'only declared origin dependencies')

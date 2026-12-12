@@ -8,11 +8,12 @@ from moex_execution import contracts as c
 from moex_execution.schedule import normalized,scheduled_eligible,scheduled_runs,encounters
 
 
-def _frames(raw,start,end,warmup):
+def _frames(raw,start,end,warmup, *, notice_end=None,trade_end=None):
     context=raw['context'];rows=pd.DataFrame(raw['rows'],columns=data.COLUMNS)
     all_clocks=sorted({0,*((r['knownAt'] or 0) for d in context['calendar']['dates'] for r in d['revisions'])})
     # Find the last *relevant* pre-start change, not the last unrelated notice.
-    clocks=[t for t in all_clocks if t<end]
+    clocks=[t for t in all_clocks if t<(notice_end or end)]
+    remaining=c.MAX_BYTES
     result=[]
     for clock in clocks:
         state=calendar.snapshot(context,clock)
@@ -64,20 +65,36 @@ def _frames(raw,start,end,warmup):
                     previous=geometry[pos]['end'];pos+=1
                 segments=[{**s,'start':max(lower,s['start']),'end':min(upper,s['end'])} for s in full if s['start']<upper and lower<s['end']]
             else:segments=[]
+        if trade_end is not None:
+            segments=[dict(s,end=min(s['end'],trade_end)) for s in segments if s['start']<trade_end]
         evidence=calendar.segments(state,context['coverage'],warmup,end)
         statuses=calendar.classify(rows,state,evidence)
         schedule=[]
+        schedule_bytes=0
         if segments:
             a,b=segments[0]['start'],segments[-1]['end']
             for day,revision in sorted(state.items()):
                 for part in calendar.clipped(revision['components'],a,b,('eligible','reason')):
-                    schedule.append(dict(tradingDate=day,sourceRefs=revision['sourceRefs'],**part))
+                    refs=revision['sourceRefs']
+                    if notice_end is not None:
+                        # Repeated source lists can be much larger than their source context.
+                        c.require(len(set(refs))==len(refs),'duplicate schedule reference')
+                        refs=sorted(refs)
+                        schedule_bytes+=sum(map(len,refs))+len(part['reason'])+60
+                        c.require(schedule_bytes<=c.MAX_BYTES,'schedule projection byte limit')
+                    schedule.append(dict(tradingDate=day,sourceRefs=refs,**part))
+        if notice_end is not None:
+            c.require(len(statuses)*20<=c.MAX_BYTES,'calendar projection byte limit')
         projected=dict(segments=segments,schedule=schedule,dispositions=[dict(time=int(t),status=s) for t,s in zip(rows['timestamp'],statuses)])
         if not result or {k:v for k,v in result[-1].items() if k!='knownAt'}!=projected:
             frame=dict(knownAt=clock,**projected)
             if clock<=start:result=[frame]
             else:result.append(frame)
-            c.bounded_json(result)
+            if notice_end is None:
+                c.bounded_json(result)
+            else:
+                if clock<=start:remaining=c.MAX_BYTES
+                remaining-=len(c.bounded_json(frame,remaining))
     return result
 
 

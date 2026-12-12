@@ -1,5 +1,18 @@
 # Tests
 
+## Fixed-RUB MOEX chains
+
+Run the five tracked `tests/pattern_lab/test_moex_chain_*.py` modules together
+through `tools/run_tests.py --` with the same external isolation, two-worker
+limit, numerical thread limits and resource budgets as the MXI checks below.
+They cover guarded synthetic dated packs, revisions across switches, readiness
+and withdrawal, mixed boundaries, exact sizing, collateral and claim clocks,
+lost support, independent replay of resealed alternative ledgers, source and
+identity bounds, and mixed direct/spawn jobs. The three-contract Si example
+uses constructed data only. Ordinary tests require no archived announcement
+files. Run authorized raw evidence checks separately when qualifying a
+reconstruction. Retain the six single-series preservation groups below.
+
 ## Single-series MXI account execution
 
 `test_moex_accounts_positive_support.py` exercises actual v3 Parquet and consistent

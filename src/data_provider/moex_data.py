@@ -269,10 +269,10 @@ class _Session:
                          ((bars["availableAt"] >= start) & (bars["availableAt"] < end)).to_numpy(),
                          diagnostics, digest.hexdigest(), self.manifest["generationId"], implementation())
 
-    def execution_context(self, instrumentId, *, start, end, warmupStart=None, timeframeMinutes=5, targetIds=()):
+    def execution_context(self, instrumentId, *, start, end, warmupStart=None, timeframeMinutes=5, targetIds=(), noticeEnd=None):
         """Owned raw observations/context under the guard, never a final-mask order permit.
 
-        Historical target releases use only announcements strictly before end.
+        Historical releases use notices strictly before noticeEnd (default end).
         The ordinary inclusive-cutoff reader identity remains provenance.
         """
         meta.require(type(targetIds) in (tuple,list) and len(targetIds)<=calendar.MAX_ROWS and
@@ -285,17 +285,19 @@ class _Session:
         warmup = start if warmupStart is None else warmupStart
         rows = validate_references(read_prices(meta.verify_member(self.root, self.manifest, entry['prices']),
                                               start=warmup, end=end), context, entry['card'])
+        horizon = end if noticeEnd is None else noticeEnd
+        meta.require(type(horizon) is int and end <= horizon <= meta.MAX_STAMP, "notice horizon")
         causal = deepcopy(context)
         for day in causal['calendar']['dates']:
-            day['revisions'] = [r for r in day['revisions'] if r['knownAt'] is None or r['knownAt'] < end]
+            day['revisions'] = [r for r in day['revisions'] if r['knownAt'] is None or r['knownAt'] < horizon]
         causal['calendar']['dates'] = [d for d in causal['calendar']['dates'] if d['revisions']]
         targets, diagnostics, _, _ = calendar.evaluate(rows, causal, start=start, end=end,
-            warmupStart=warmup, timeframeMinutes=timeframeMinutes, strict=False,releaseEvidence=origins)
+            warmupStart=warmup, timeframeMinutes=timeframeMinutes, strict=False,releaseEvidence=origins, noticeEnd=horizon)
         for key in ('context','prices'):
             meta.verify_member(self.root, self.manifest, entry[key])
         self.check()
         return dict(instrumentId=instrumentId, card=deepcopy(entry['card']), rows=rows.to_dict('records'),
-                    context=causal, targets=[t for t in targets if t['availableAt'] < end],
+                    context=causal, targets=[t for t in targets if t['availableAt'] < horizon],
                     targetEvidence=[v for v in origins.values() if v is not None],
                     diagnostics=diagnostics, readerIdentity=sliced.inputIdentity,
                     generationId=sliced.generationId, implementation=sliced.implementation)

@@ -1,6 +1,7 @@
 # Pattern Lab research guide
 
-Single-series MXI RUB research account execution has a separate
+Single-series MXI research accounts and fixed-RUB contract chains for MXI,
+CR and Si share a dedicated
 [MOEX account API](moex_accounts/README.md): guarded causal preparation, explicit
 tick/kopeck scenarios, independent ledger validation and the existing direct/spawn
 worker path. This does not add MOEX Configuration Study/Strategy Screen reports
@@ -378,7 +379,9 @@ retain admissible 5m observations but cannot claim full daily completion or an u
 session anchor. Current base and historical diagnostic releases use distinct cutoffs
 with the same classification rules; selected trading-date bounds do not certify
 intraday expiry or execution. Crypto's ordinary unknown metadata keys remain preserved.
-Current Pattern Lab studies/accounts still refuse that market. Explicit MOEX
+Legacy studies and crypto accounts still refuse that market. The dedicated
+[MOEX chain API](moex_accounts/README.md#fixed-rub-chains) accepts guarded
+dated pack reads and an explicit offline financial bundle. Explicit MOEX
 collection uses `python -B -m tools.pattern_lab moex-data` with catalogue, collect,
 update, verify, recover and abort subcommands; see the [shared provider's closed
 requests, evidence, limits and recovery contract](../../src/data_provider/README.md#explicit-moex-iss-collection-and-recovery).
