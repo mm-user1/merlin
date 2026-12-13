@@ -433,6 +433,7 @@ def _refuse_change(prepared,doc,reason):
     before = prepared.document()
     doc['inputId'] = digest(economic(doc))
     assert doc['sources']==before['sources'] and doc['inputId']!=before['inputId']
+    assert doc['provenance']==before['provenance']
     with pytest.raises(AccountError,match=reason):
         PreparedChain(bounded_json(doc))
 
@@ -727,7 +728,7 @@ def _derived(length,count=1,anchor=T+S):
     return p
 
 
-def _change_origin(prepared,index,clock,reason='definitionChanged',possible=False):
+def _change_origin(prepared,index,clock,reason='definitionChanged',possible=False,match='target contradiction'):
     from moex_execution import PreparedChain
     from moex_execution.contracts import bounded_json,digest,economic
     doc = prepared.document()
@@ -738,7 +739,7 @@ def _change_origin(prepared,index,clock,reason='definitionChanged',possible=Fals
         doc['inputId'] = digest(economic(doc))
         assert doc['inputId']!=prepared.document()['inputId'] and PreparedChain(bounded_json(doc)).document()==doc
     else:
-        _refuse_change(prepared,doc,'target contradiction')
+        _refuse_change(prepared,doc,match)
 
 
 @pytest.mark.parametrize('length',[60,120,240])
@@ -1130,3 +1131,302 @@ def test_j5_publication(tmp_path,mode,known,monkeypatch):
     else:
         doc['inputId'] = digest(economic(doc))
         assert PreparedChain(bounded_json(doc)).document()==doc
+
+
+_DEFINITION = 'definitionChanged'
+_SUPPORT = 'constituentsUnsupported'
+
+
+def _calendar(p,*changes,day='2020-01-01'):
+    """Each revision spans its outer components unless the scope is hidden."""
+    cal = p.items[0]['context']['calendar']
+    if day=='2020-01-01':
+        cal.update(mode='evidencedAnnouncements',dates=[])
+    records = []
+    for i,(t,complete,hours) in enumerate(changes):
+        scope = dict(start=hours[0]['start'],end=hours[-1]['end'],sourceRefs=['local'])
+        records.append(dict(revisionId=str(i),supersedes=str(i-1) if i else None,knownAt=t,
+                            complete=bool(complete),components=hours,sourceRefs=['local'],
+                            dateScope=None if complete is None else scope))
+    cal['dates'].append(dict(tradingDate=day,revisions=records))
+
+
+def _calendar_result(p,path,releases,losses,equity,elapsed=None):
+    from moex_execution import execute_chain,validate_chain
+    prepared,doc = _restored(p,path)
+    m = doc['slices'][0]
+    assert [v['availableAt'] for v in m['targets']]==releases
+    assert [c and (c['knownAt'],c['reason']) for c in (v['contradiction'] for v in m['targets'])]==losses
+    r = execute_chain(prepared)
+    assert [f['quantity'] for f in r['fills']]==([1] if equity==11000 else [])
+    assert r['finalEquity']==equity
+    if equity is None:
+        w, = r['unavailable']
+        if elapsed is not None:
+            assert (w['reason'],w['knownAt'],w['detectedAt'],w['detectedPhase'])==(
+                'laterCalendarContradiction',elapsed,elapsed,'support')
+        else:
+            assert (w['reason'],w['knownAt'],w['detectedAt'],w['detectedPhase'])==(
+                'releasedTargetContradiction',next(c[0] for c in losses if c),p.ds[0]['emittedAt'],'decision')
+    assert validate_chain(prepared,r)
+    return prepared,m['frames'],{k:v for k,v in r.items() if k not in ('inputId','bundleId','resultId')}
+
+
+def _before_view(path,length,mode):
+    p = _derived(length,2,T)
+    x,y,end = T+length*M,p.request['start'],p.request['end']
+    p.request['start'] = y+S
+    full = [phase(T,end)]
+    cut = [phase(T,y-1),phase(y-1,y,False),phase(y,end)]
+    changes = [(T,True,full)]
+    releases,losses = [x,y],[None,None]
+    if mode in ('prior','joint','delay'):
+        t = {'prior':y-1,'joint':y+1,'delay':y}[mode]
+        changes.extend([(t,None,full),(t+1,True,full)])
+        losses[0] = (t,_DEFINITION)
+        if mode=='joint':
+            losses[1] = losses[0]
+        if mode=='delay':
+            releases[1] = p.ds[0]['originalRelease'] = t+1
+    if mode=='truncate':
+        changes.extend([(y+1,True,cut),(y+2,True,full)])
+        losses[1] = (y+1,_DEFINITION)
+    if mode=='first':
+        changes.append((y+M,True,cut))
+        p.rows[-1]['blockStart'] = y
+        losses[1] = (y+M,_DEFINITION)
+    else:
+        changes.append((y+M,True,[phase(T,end,True,'restored')]))
+    _calendar(p,*changes)
+    prepared,frames,_ = _calendar_result(p,path,releases,losses,None if any(losses) else 11000)
+    assert frames[0]['knownAt']==y+M
+    return prepared,frames
+
+
+@pytest.mark.parametrize('length',[60,120,240])
+@pytest.mark.parametrize('delta',[-1,0,1,30000,59999,60000])
+def test_k1_reach(tmp_path,length,delta):
+    prepared,_ = _before_view(tmp_path,length,'intact')
+    _change_origin(prepared,0,T+2*length*M+delta,possible=delta<0,match='target contradiction on shared run')
+
+
+@pytest.mark.parametrize('length',[60,120,240])
+def test_k1_prestart_pairs(tmp_path,length):
+    prepared,frames = _before_view(tmp_path/'intact',length,'intact')
+    for mode in ('prior','joint','truncate'):
+        assert _before_view(tmp_path/mode,length,mode)[1]==frames
+    _change_origin(prepared,1,T+2*length*M+1,possible=True)
+
+
+@pytest.mark.parametrize('mode',['delay','first','reverse','reverseCut','date','start'])
+def test_k1_publication_order(tmp_path,mode):
+    x,y,end = T+60*M,T+120*M,T+130*M
+    if mode in ('delay','first'):
+        prepared,_ = _before_view(tmp_path,60,mode)
+        if mode=='delay':
+            _change_origin(prepared,0,y+1,match='target contradiction on shared run')
+        else:
+            _change_origin(prepared,1,None,match='target contradiction missing or delayed')
+        return
+    p = _derived(60,2,T)
+    p.request['start'] = y+S
+    final = (y+M,True,[phase(T,end,True,'restored')])
+    if mode.startswith('reverse'):
+        p.ds[0].update(targetId=f'{T}:{x}',originalRelease=y+1)
+        full = [phase(T,end)]
+        cut = [phase(T,y-1),phase(y-1,end,False)]
+        lost = mode=='reverseCut'
+        _calendar(p,(T,True,full),(y+1,True,cut if lost else full),(y+2,True,full),final)
+        _calendar(p,(T,True,[phase(T,x,False)]),(y+1,True,[phase(end,end+1,False)]),day='2020-01-02')
+        prepared,_,_ = _calendar_result(p,tmp_path,[y,y+1],[(y+1,_DEFINITION) if lost else None,None],
+                                       None if lost else 11000)
+        assert [v['end'] for v in prepared.document()['slices'][0]['targets']]==[y,x]
+        if not lost:
+            _change_origin(prepared,1,y+2,match='target contradiction on shared run')
+        return
+    if mode=='date':
+        for row in p.rows[1:]:
+            row['tradingDate'] = '2020-01-02'
+        _calendar(p,(T,True,[phase(T,x)]),(y,True,[phase(T-1,T,False)]))
+        _calendar(p,(y,True,[phase(T,end)]),final,day='2020-01-02')
+    else:
+        for row in p.rows[1:]:
+            row['blockStart'] = x
+        hours = [phase(T,x,False),phase(x,end)]
+        _calendar(p,(T,True,[phase(T,x)]),(y,True,hours),(y+M,True,[hours[0],phase(x,end,True,'restored')]))
+    _,frames,_ = _calendar_result(p,tmp_path,[x,y],[(y,_DEFINITION),None],None)
+    assert frames[0]['knownAt']==y+M
+
+
+@pytest.mark.parametrize('mode',['tied','survivor','joint'])
+def test_k1_expiry(tmp_path,mode):
+    p = _derived(60,4,T)
+    p.slots[0]['readiness'] = [dict(feature='seed',seedAt=T,lookback=1)]
+    z,end = p.request['start'],p.request['end']
+    p.request['start'] = z+S
+    u = z+1
+    v = u if mode=='joint' else u+1
+    full = [phase(T,end)]
+    cut = [phase(T,z-60*M-1),phase(z-60*M-1,end,False)]
+    _calendar(p,(T,True,full),(v,True,cut),(v+1,True,full),(z+M,True,[phase(T,end,True,'restored')]))
+    if mode!='joint':
+        _calendar(p,(u,True,[phase(z-60*M,z,False)]),(v,True,[phase(end,end+1,False)]),day='2020-01-02')
+    losses = [None,None,(v,_DEFINITION),(u,_DEFINITION if mode=='joint' else _SUPPORT)]
+    prepared,frames,_ = _calendar_result(p,tmp_path,[T+i*60*M for i in range(1,5)],losses,None)
+    assert frames[0]['knownAt']==z+M
+    if mode!='joint':
+        index,clock = (2,u) if mode=='tied' else (0,v)
+        _change_origin(prepared,index,clock,match='target contradiction on shared run')
+
+
+def _masked(path,length,mode):
+    p = _derived(length,2,T)
+    x,y,end = T+length*M,p.request['start'],p.request['end']
+    u = y+1
+    clip = mode.startswith('clipped')
+    prior = mode.startswith('previous')
+    anchor = T-60*M if mode.startswith('hidden') else T
+    p.rows[0]['blockStart'] = p.rows[1]['blockStart'] = anchor
+    p.rows[-1]['blockStart'] = y+S
+    if clip:
+        p.request['start'] = y-S
+        p.slots[0]['lastTradeEnd'] = y-1
+    hours = [phase(anchor,y),phase(y,y+S,False),phase(y+S,end)]
+    changes = [(T,True,hours)]
+    if mode in ('short','clippedShort'):
+        changes.append((u,True,[phase(T,y-1),phase(y-1,y+S,False),hours[2]]))
+    if mode in ('shift','previousShift'):
+        changes.append((u+int(prior),True,[phase(T-1,y),*hours[1:]]))
+    if mode=='scope':
+        changes.append((u,None,hours))
+    if mode=='hiddenBreak':
+        changes.append((u,False,[phase(anchor,T-1),phase(T,y),*hours[1:]]))
+    _calendar(p,*changes)
+    mask = [(u+int(prior),True,[phase(T,y,False)])]
+    if prior:
+        mask.insert(0,(u,True,[phase(T,x,False)]))
+    _calendar(p,*mask,day='2020-01-02')
+    first = _DEFINITION if mode in ('shift','scope','hiddenBreak') else _SUPPORT
+    second = _DEFINITION if mode in ('short','clippedShort','previousShift') else first
+    return _calendar_result(p,path,[x,y],[(u,first),(u+int(prior),second)],None,u if clip else None)
+
+
+@pytest.mark.parametrize('length',[60,120,240])
+@pytest.mark.parametrize('index',[0,1])
+def test_k1_masked(tmp_path,length,index):
+    prepared,frames,ledger = _masked(tmp_path/'opaque',length,'opaque')
+    assert _masked(tmp_path/'shift',length,'shift')[1:]==(frames,ledger)
+    assert _masked(tmp_path/'scope',length,'scope')[1:]==(frames,ledger)
+    _change_origin(prepared,index,T+2*length*M+1,match='target contradiction on shared run')
+
+
+@pytest.mark.parametrize('mode',['previous','clipped','hidden','short'])
+def test_k1_distinct_losses(tmp_path,mode):
+    prepared,frames,_ = _masked(tmp_path/mode,60,mode)
+    u = T+120*M+1
+    if mode=='short':
+        _change_origin(prepared,1,u,_SUPPORT,match='target contradiction definition')
+        return
+    other = dict(previous='previousShift',clipped='clippedShort',hidden='hiddenBreak')[mode]
+    assert _masked(tmp_path/other,60,other)[1]==frames
+    _change_origin(prepared,1,u+int(mode=='previous'),possible=mode!='hidden',
+                   match='target contradiction on shared run')
+
+
+def _flank(path,mode):
+    a,b,u = T+S,T+5*S,T+26*M
+    right = mode in ('right','adjacent','omitRight','omitRightFull','clipped','clippedGap')
+    close = b+(2 if right else 1)*S
+    emit,end = close+S,close+2*S
+    delayed = mode in ('delayed','omitLate')
+    release = u if delayed else b
+    p = Case()
+    p.extend((end-T)//S)
+    p.request.update(start=b,timeframeMinutes=1440)
+    p.ds[0].update(targetId=f'{a}:{b}',originalRelease=u if mode=='omitAdvance' else release,emittedAt=emit)
+    p.rows[:] = [dict(p.rows[0],timestamp=a,end=a+S,blockStart=a),
+                 dict(p.rows[0],timestamp=emit,end=end,blockStart=close,tradingDate='2020-01-02')]
+    ctx = p.items[0]['context']
+    ctx['assurance']['requestEnd'] = ctx['coverage'][0]['end'] = end
+    full = [phase(T,a,False),phase(a,b),phase(b,close,False)]
+    alt = deepcopy(full)
+    complete = mode in ('adjacent','elsewhere','mask','omitFull','omitRightFull','clipped','omitAdvance','omitDelay')
+    if mode.startswith('omit'):
+        alt.pop(-1 if right else 0)
+    elif mode in ('right','adjacent','clippedGap'):
+        edge = T+32*M
+        alt[-1:] = [phase(b,edge,False),phase(edge+int(mode!='adjacent'),close,False,'pause')]
+    elif not complete:
+        alt[0]['end'] -= 1
+    t = b if delayed or mode=='omitAdvance' else u
+    changes = [(T,True,full)]
+    if mode=='early':
+        changes.append((u-1,False,full))
+    changes.append((t,complete,alt))
+    if mode=='omitDelay':
+        changes.append((u+1,False,alt))
+    _calendar(p,*changes,(t+M,True,full))
+    if mode.startswith('clipped'):
+        p.slots[0]['lastTradeEnd'] = T+6*S
+        p.rows.pop()
+    else:
+        _second_date(p,T,close,end,True)
+    if mode in ('tie','mask'):
+        _second_date(p,u,a,a+S,False,day='2020-01-03')
+    if mode=='filled':
+        _second_date(p,u,a-1,a,False,day='2020-01-03')
+    if mode=='elsewhere':
+        _calendar(p,(u,False,[phase(T,T+1,False),phase(T+2,T+3,False)]),day='2020-01-03')
+    loss = None if complete or delayed else (u,_DEFINITION)
+    if mode in ('early','mask','omitDelay'):
+        loss = dict(early=(u-1,_DEFINITION),mask=(u,_SUPPORT),omitDelay=(u+1,_DEFINITION))[mode]
+    elapsed = u if mode.startswith('omitRight') else None
+    equity = 10000 if mode.startswith('clipped') else None if loss or elapsed else 11000
+    return _calendar_result(p,path,[release],[loss],equity,elapsed)
+
+
+@pytest.mark.parametrize('mode',['erase','delay','reason','early','right','filled','tie','adjacent','elsewhere'])
+def test_k2_flanks(tmp_path,mode):
+    u = T+26*M
+    base = 'left' if mode in ('erase','delay','reason','early') else mode
+    prepared,frames,_ = _flank(tmp_path/base,base)
+    if mode=='early':
+        assert _flank(tmp_path/'early','early')[1]==frames
+        _change_origin(prepared,0,u-1,possible=True)
+    elif mode in ('reason','tie'):
+        if mode=='tie':
+            _flank(tmp_path/'mask','mask')
+        _change_origin(prepared,0,u,_SUPPORT,match='target contradiction definition' if mode=='tie'
+                       else 'target contradiction (definition|support)')
+    elif mode in ('erase','delay','right','filled'):
+        _change_origin(prepared,0,u+1 if mode=='delay' else None,match='target contradiction missing or delayed')
+
+
+@pytest.mark.parametrize('mode',['delayed','omitLate'])
+def test_k2_release(tmp_path,mode):
+    from moex_execution import PreparedChain
+    from moex_execution.contracts import bounded_json,digest,economic
+    prepared,frames,ledger = _flank(tmp_path/mode,mode)
+    assert ledger['activations'][0]['firstReadyAt']==T+26*M
+    doc = prepared.document()
+    doc['slices'][0]['targets'][0]['availableAt'] = T+5*S
+    if mode=='delayed':
+        _refuse_change(prepared,doc,'daily membership')
+    else:
+        other = _flank(tmp_path/'advance','omitAdvance')
+        doc['inputId'] = digest(economic(doc))
+        assert other[1]==frames and other[0].document()['inputId']==doc['inputId']
+        assert PreparedChain(bounded_json(doc)).document()==doc
+
+
+@pytest.mark.parametrize('mode',['omit','omitRight','clipped'])
+def test_k2_omission(tmp_path,mode):
+    prepared,frames,_ = _flank(tmp_path/mode,mode)
+    other = 'clippedGap' if mode=='clipped' else mode+'Full'
+    assert _flank(tmp_path/other,other)[1]==frames
+    if mode=='omit':
+        assert _flank(tmp_path/'later','omitDelay')[1]==frames
+        _change_origin(prepared,0,None,possible=True)
+        _change_origin(prepared,0,T+26*M+1,possible=True)
+    if mode=='clipped':
+        assert frames[0]['segments'][-1]['end']==T+6*S

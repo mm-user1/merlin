@@ -203,13 +203,24 @@ rules it out. Otherwise a hidden scope or clipped predecessor can be decisive.
 Check release, intervening views and the claimed first loss separately.
 At a grouped clock, all candles on the same date and true run start share
 establishment. A new release or constituent-only loss still requires it.
-A prior withdrawal ends that requirement. Reconstruction has no later
-withdrawals. Five-minute candles have no establishment requirement.
+A definition loss ends that requirement immediately. Withdrawn candles
+stay withdrawn after restoration. Before the first retained view a
+required candle proves the run reaches its end, including any earlier
+aligned candle. A shorter candle alone cannot rule out truncation.
+Where the whole interval remains visibly eligible on its publishing
+date, even a shorter required candle proves the common start and
+establishment hidden by overlap. A clipped tail may still differ.
+Reconstruction has no later withdrawals. Five-minute candles have no
+establishment requirement.
 
 A visible blockStart on a unique piece can prove the true start of that
-same daily run even if its first piece is ambiguous. A proven change of
-definition takes priority over unsupported constituents. The ledger
-records the target withdrawal without distinguishing those two causes.
+same daily run even if its first piece is ambiguous. A gap between any
+two successive pieces of that date proves incompleteness, even on a
+closed flank or when another date fills the gap. This applies at release
+and through first withdrawal. Adjacent closed pieces count as coverage.
+Contiguity cannot prove completeness when outer scope is hidden.
+A proven definition change takes priority over unsupported constituents.
+The ledger records the withdrawal without distinguishing those causes.
 
 Under ambiguous ownership a reference-only failure implies resolved
 prices where any owner is eligible. Combine these pieces with unique

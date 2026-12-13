@@ -3,6 +3,8 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date
+from heapq import heappop, heappush
+from itertools import pairwise
 import hashlib
 import json
 from pathlib import Path
@@ -288,7 +290,10 @@ def _ambiguous_status(required,prices):
 
 
 def _daily_definition(target,pieces,anchors,limit):
-    """Compare maximal eligible runs and retain ownership through closed gaps."""
+    """Compare maximal eligible runs across the retained publishing date."""
+    # Even closed flanks must partition a complete date. Outer scope can be hidden.
+    if any(left[1] < right[0] for left,right in pairwise(pieces)):
+        return False
     a,b = target['start'],min(target['end'],limit)
     # Only the last aligned constituent can cross the trade cutoff.
     actual = [(anchors.get(target['tradingDate'],x) if i==0 else x,y)
@@ -372,20 +377,27 @@ def _targets(m,starts,views,begin,stop,limit):
         if loss:
             c.require(m['assurance']['calendarMode']!='reconstructedZeroLatency','target contradiction on reconstruction')
         if derived:
-            # At one clock releases and definition losses precede a query.
-            # A constituent-only loss still needs establishment at that clock.
             key = day,target['spans'][0]['blockStart']
             run = events[key]
-            run.append((target['availableAt'],0,1))
+            # Exclusive expiry in ms. A constituent loss still requires the
+            # definition at its own clock. A definition loss expires immediately.
+            expiry = c.MAX_STAMP+1
             if loss:
-                run.append((loss['knownAt'],2 if loss['reason']=='constituentsUnsupported' else 0,-1))
+                expiry = loss['knownAt'] + int(loss['reason']=='constituentsUnsupported')
+            run.append((target['availableAt'],0,target['end'],expiry))
         last = bisect_left(clocks,loss['knownAt']) if loss else len(frames)
         left = max(0,first)
         if last > left:
             queries[left].append((target,-1))
             queries[last].append((target,1))
             counts[target['id']] = left-last
-        if not loss or loss['knownAt'] < clocks[0]:
+        if not loss:
+            continue
+        if loss['knownAt'] < clocks[0]:
+            # Without a view, only a required definition reaching at least
+            # this far proves the aligned prefix still fits the run.
+            if derived and loss['reason']=='definitionChanged':
+                run.append((loss['knownAt'],1,target['end'],None))
             continue
         complete = target['end'] <= limit
         exact = target['timeframeMinutes']==5 and complete
@@ -404,11 +416,11 @@ def _targets(m,starts,views,begin,stop,limit):
             status = established.get(key)
             if status is False:
                 defined = False
-            elif complete and defined is True and not support_loss:
-                # The entire original run segment is still present. Only
-                # loss of establishment could remove this definition.
+            elif complete and defined is not False and not support_loss:
+                # Visible geometry supplies the length. Any required candle
+                # on this run proves the shared start and establishment.
                 c.require(status is None,'target contradiction on established run')
-                run.append((loss['knownAt'],1,0))
+                run.append((loss['knownAt'],1,0,None))
         if defined is False:
             c.require(not support_loss,'target contradiction definition')
         elif complete and (exact or support_loss):
@@ -416,11 +428,15 @@ def _targets(m,starts,views,begin,stop,limit):
                       'target contradiction support')
 
     for changes in events.values():
-        users = 0
-        for _,phase,delta in sorted(changes):
-            users += delta
-            if phase == 1:
-                c.require(users==0,'target contradiction on shared run')
+        # Releases precede queries at ties. Discard expired heap heads lazily.
+        required = []
+        for clock,query,end,expiry in sorted(changes):
+            if not query:
+                heappush(required,(-end,expiry))
+                continue
+            while required and required[0][1] <= clock:
+                heappop(required)
+            c.require(not required or -required[0][0] < end,'target contradiction on shared run')
     _count_views(m,limit,starts,views,queries,counts)
 
 
