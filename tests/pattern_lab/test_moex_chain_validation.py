@@ -497,3 +497,35 @@ def test_h123_fixed_pair(tmp_path,monkeypatch,bad):
     assert validate_chain(prepared,decode(*encode(r)))
     with pytest.raises(AccountError,match='required fill|replay'):
         validate_chain(prepared,decode(*encode(alt)))
+
+
+@pytest.mark.parametrize('bad',['removed','delayed','wrongTarget','spurious'])
+def test_j2_fixed_origin(tmp_path,bad,monkeypatch):
+    from ._moex_chain import phase,revisions
+    from moex_execution import chain_execution,execute_chain
+    p = _hour('sparse')
+    p.request['start'] = T+60*M
+    p.ds[0]['emittedAt'] = T+63*M
+    full = [phase(T,T+65*M)]
+    p.items[0] = revisions(p.items[0],[(T,True,full),(T+61*M,False,full),(T+62*M,True,full)])
+    p.items[0]['context']['calendar']['dates'][0]['revisions'][1]['dateScope'] = None
+    prepared = p.prepare(tmp_path)
+    assert PreparedChain(prepared.raw).document()==prepared.document()
+    r = execute_chain(prepared)
+    w, = r['unavailable']
+    assert (w['reason'],w['knownAt'],w['detectedAt'])==('releasedTargetContradiction',T+61*M,T+63*M)
+    assert not r['fills'] and r['finalEquity'] is None
+    monkeypatch.setattr(chain_execution._Account,'run',lambda self:pytest.fail('executor called'))
+    assert validate_chain(prepared,decode(*encode(r)))
+    if bad=='removed':
+        r['unavailable'].clear()
+    elif bad=='delayed':
+        w['knownAt'] += 1
+    elif bad=='wrongTarget':
+        w['targetId'] = f'{T}:{T+S}'
+    else:
+        r['unavailable'].append(dict(w,reason='laterCalendarContradiction',targetId=None))
+    r.pop('resultId')
+    r['resultId'] = digest(r)
+    with pytest.raises(AccountError,match='replay'):
+        validate_chain(prepared,decode(*encode(r)))

@@ -222,17 +222,18 @@ class _Account:
         if loss:
             self.log.loss(t,'incoming',sid,**loss)
             return
-        if self.log.lost:
-            return fact
-        if t >= w.begin:
+        if not self.log.lost and t >= w.begin:
             if t == w.first:
                 self.activation['firstReadyAt'] = t
             if row and self.activation['firstOpenAt'] is None:
                 self.activation['firstOpenAt'] = t
         duties,reopened = self.tl.geometry(t)
-        self.reopen = max(self.reopen,reopened)
+        # The private hold needs the same unconditional embargo proof.
         if duties and not self.require_break(duties[0][1],t,'incoming'):
             return
+        if self.log.lost:
+            return fact
+        self.reopen = max(self.reopen,reopened)
         if self.position:
             r = self.log.tariff(w,t,'incoming',self.position['id'])
             if not r:

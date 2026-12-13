@@ -236,18 +236,18 @@ def _fold(doc,result):
         if issue:
             log.loss(t,'incoming',sid,**issue)
             continue
-        if log.lost:
-            continue
-        if sid in opened:
+        if not log.lost and sid in opened:
             current = opened[sid]
             if row and current['firstOpenAt'] is None:
                 current['firstOpenAt'] = t
             if w.first is not None and t >= w.first:
                 current['firstReadyAt'] = w.first
         breaks,edge = calendar.geometry(t)
-        reopen = max(reopen,edge)
         if breaks and not all(log.use(key,'roster',t,'incoming') for key in breaks[0][1]):
             continue
+        if log.lost:
+            continue
+        reopen = max(reopen,edge)
         if held:
             old = active_rule
             active_rule = log.tariff(w,t,'incoming',held['id'])

@@ -195,18 +195,41 @@ usable observation across its spans. A clipped target can have none.
 Check the publishing date across daily gaps and all its eligible runs.
 A visible withdrawal bounds the first contradiction even after restoration.
 Fully visible five-minute releases have an exact first loss or none.
-Other views can resolve static price coverage under an overlap, without
-changing the calendar as known at a past action.
+For 60, 120 and 240 minutes the grid depends on an established run.
+All components of one date in one view carry the same revision references.
+A sourced, adjoining closed predecessor establishes the start. With an
+earlier component on that date, a visible gap or an empty reference list
+rules it out. Otherwise a hidden scope or clipped predecessor can be decisive.
+Check release, intervening views and the claimed first loss separately.
+At a grouped clock, all candles on the same date and true run start share
+establishment. A new release or constituent-only loss still requires it.
+A prior withdrawal ends that requirement. Reconstruction has no later
+withdrawals. Five-minute candles have no establishment requirement.
+
+A visible blockStart on a unique piece can prove the true start of that
+same daily run even if its first piece is ambiguous. A proven change of
+definition takes priority over unsupported constituents. The ledger
+records the target withdrawal without distinguishing those two causes.
+
+Under ambiguous ownership a reference-only failure implies resolved
+prices where any owner is eligible. Combine these pieces with unique
+coverage across views inside the actual price window. A coverage failure
+may identify only an unresolved remainder or independent unowned time.
+This consistency check cannot change an earlier as-known action.
 
 For a calendar loss, compare only its decisive local windows through the
 current episode. A visible disappearance dates the start of an empty
-piece. A higher-priority date's hidden scope can become decisive later,
+piece. An actual adjacent component at either edge of a connected hole
+proves some announcement in a revision calendar. A projection cutoff
+alone supplies no such evidence. Check history at the selected point,
+so widening the hole elsewhere cannot restart the episode.
+A higher-priority date's hidden scope can become decisive later,
 even without changing the projected frame. Admission can then bound
 publication between disappearance and detection. Replay at a trusted
 identity pair still requires the exact recorded publication.
 
 The guard remains responsible for omitted history, the first release,
-date completeness and the establishment of a true anchor. Replay shares
+date completeness and unobserved evidence of anchor establishment. Replay shares
 the evidence indexes, calendar geometry, witness and record helpers.
 It checks fills, decisions and accounting in a separate financial fold.
 
@@ -216,7 +239,11 @@ supportedThrough is the first loss clock or end. lastSupportedTime is the
 last prefix sample. Diagnostic facts freeze there. A proved claim can still
 reconcile after an age gap. To prove final equity in that case, the claim
 must block trading through discharge exactly at end. During the hold,
-check ownership, waits and market support privately. Stop extending that
+both folds check ownership, waits, restrictions and market support
+privately. After market support they consume the first sufficient binding
+embargo's indispensable rosters, even while flat. This can establish a
+first use or defeat the proof. Public activation, reopening, missed duties,
+orders and trades stay frozen during this check. Stop extending that
 proof at the first defeating gap or discharge. Keep checking consumed facts
 through their notice cutoffs. Missing strategy history or disputed money can
 leave finalEquity null. Only completed accounts have performance. The model

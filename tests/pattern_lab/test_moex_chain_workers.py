@@ -137,3 +137,43 @@ def test_h123_mixed_jobs(tmp_path):
     assert halt['states'][-1]['balance']==whole['finalEquity']==10725 and whole['completed']
     assert halt['finalEquity'] is None and sale['diagnostic']['balance']==9953
     assert sale['supportedThrough']==T+1450*M and endpoint['supportedThrough']==T+6*M
+
+
+def test_j12_mixed_workers(tmp_path):
+    from ._moex_chain import T,S,M,phase,revisions
+    jobs = [AccountJob(leading_zero_account(tmp_path/'v4'))]
+    for dispute in (False,True):
+        p = Case(3)
+        del p.ds[1:]
+        p.change(T+2*S,maxMarkAgeMs=M)
+        p.rules[1]['expiry']['fixed'] = 275
+        p.x[0].update(usableAt=T+6*S,completionAt=T+6*S)
+        p.x.pop()
+        end = T+2000*M
+        p.slots[2].update(eligibleAt=T+4*S,lastTradeEnd=end,snapshotAt=end)
+        p.items[2]['rows'] = []
+        ctx = p.items[2]['context']
+        ctx['coverage'][0]['end'] = ctx['assurance']['requestEnd'] = end
+        ctx['calendar']['dates'][0]['revisions'][0]['dateScope']['end'] = end
+        p.items[2] = revisions(p.items[2],[(T,True,[phase(T,T+4*S),phase(T+4*S,end,False)])])
+        if dispute:
+            p.notice('roster',T+14*M,T+14*M)
+            p.bundle['amendments'][0]['seriesId'] = p.slots[2]['seriesId']
+        jobs.append(ChainAccountJob(p.prepare(tmp_path/str(dispute))))
+    p = Case()
+    p.extend(15)
+    p.request.update(timeframeMinutes=60,start=T+65*M)
+    p.ds[0].update(targetId=f'{T+S}:{T+65*M}',originalRelease=T+65*M,emittedAt=T+70*M)
+    p.rows[:] = [dict(p.rows[0],timestamp=a,end=a+S,blockStart=T+S) for a in (T+S,T+70*M)]
+    ctx = p.items[0]['context']
+    ctx['calendar']['dates'][0]['revisions'][0]['dateScope']['end'] = T+75*M
+    ctx['coverage'][0]['end'] = ctx['assurance']['requestEnd'] = T+75*M
+    p.items[0] = revisions(p.items[0],[(T,True,[phase(T,T+S,False),phase(T+S,T+75*M)])])
+    jobs.append(ChainAccountJob(p.prepare(tmp_path/'hour')))
+    direct = run_jobs(jobs,workers=1)
+    assert bounded_json(direct)==bounded_json(run_jobs(iter(jobs),workers=2))
+    ids = [j.prepared.document()['inputId'] for j in jobs]
+    assert [r['inputId'] for r in direct]==sorted(ids)
+    ok,failed,hour = [direct[sorted(ids).index(i)] for i in ids[1:]]
+    assert ok['finalEquity']==10725 and failed['finalEquity'] is None
+    assert failed['unavailable'][-1]['detectedAt']==T+3*S and hour['finalEquity']==11000

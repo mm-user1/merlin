@@ -567,3 +567,131 @@ def test_h1_private(tmp_path,a,b,notice):
             assert (u[1]['start'],u[1]['end'],u[1]['detectedPhase'])==(T+a*M,T+b*M,'support')
             assert u[1]['detectedAt']==T+notice*M and u[1]['lastSupportedPhase']==('snapshot' if notice==15 else 'settlement')
     _checked(p,tmp_path,check)
+
+
+def _private_break(pay,notice,length=1440,age=M,halt=None,zero=False,price=None):
+    from ._moex_chain import phase,revisions
+    p = Case(3)
+    del p.ds[1:]
+    p.change(SNAP,maxMarkAgeMs=age)
+    p.rules[1]['expiry']['fixed'] = 275
+    p.x[0].update(usableAt=price or pay,completionAt=pay)
+    p.x.pop()
+    end,edge = T+2000*M,END+length*M
+    p.slots[2].update(eligibleAt=END,lastTradeEnd=end,snapshotAt=end)
+    c = p.items[2]['context']
+    c['coverage'][0]['end'] = c['assurance']['requestEnd'] = end
+    c['calendar']['dates'][0]['revisions'][0]['dateScope']['end'] = end
+    p.items[2]['rows'] = []
+    p.items[2] = revisions(p.items[2],[(T,True,[phase(T,END),phase(END,edge,False),phase(edge,end)])])
+    if notice:
+        p.notice('roster',notice,min(END,notice))
+        p.bundle['amendments'][0]['seriesId'] = p.slots[2]['seriesId']
+    if halt:
+        _halt(p,1,halt,halt+1,T+14*M)
+    if zero:
+        bar = p.items[1]['rows'][3]
+        bar['volumeContracts'] = 0
+        for key in bar:
+            if 'positive' in key.lower():
+                bar[key] = None
+    return p
+
+
+def _check_private(p,tmp_path,expected):
+    from moex_execution import execute_chain,validate_chain,PreparedChain
+    prepared = p.prepare(tmp_path)
+    assert PreparedChain(prepared.raw).document()==prepared.document()
+    r = execute_chain(prepared)
+    pay = p.x[0]['completionAt']
+    stale = p.rules[1]['maxMarkAgeMs']==M
+    claim, = r['claims']
+    trade, = r['trades']
+    assert (claim['priceUsedAt'],claim['completionUsedAt'],claim['signedQuantity'])==(p.x[0]['usableAt'],pay,1)
+    assert (trade['gross'],trade['fees'],trade['recognizedAt'],trade['reasons'])==(1000,275,pay,['expiry'])
+    assert len(r['fills'])==1 and not r['policyFailures'] and r['states'][-1]['balance']==10725
+    assert r['exposureKnown'] and r['unresolvedExposure']==0 and not r['completed'] and r['performance'] is None
+    assert r['finalEquity']==(10725 if pay==T+6*S and not expected else None)
+    if stale:
+        assert r['supportedThrough']==r['coverage'][-1]['end']==SNAP+1 and r['lastSupportedTime']==SNAP
+        assert [x['firstOpenAt'] for x in r['activations']]==[T,SNAP] and r['activations'][1]['retiredAt'] is None
+        assert [r['diagnostic'][k] for k in ('balance','equity','fees','trades')]==[9725,9725,275,0]
+    assert [(u['reason'],u['detectedAt'],u['detectedPhase']) for u in r['unavailable']]==[
+        ('staleMark',SNAP+1,'claimMark')]*stale+expected
+    for u in r['unavailable'][int(stale):]:
+        if u['reason']!='contraryNotice':
+            assert u['seriesId']==p.slots[1]['seriesId']
+            continue
+        first = END if u['detectedPhase']=='activation' else T+3*S
+        assert u['start']==u['end']==first and u['affectedPhase']==('activation' if first==END else 'incoming')
+        assert u['seriesId']==p.slots[2]['seriesId'] and u['dependency']=='roster' and u['decisionId'] is None
+        assert u['knownAt']==p.bundle['amendments'][0]['discoveredAt']
+        when = u['detectedAt']
+        prior = (SNAP,'snapshot')
+        if claim['priceUsedAt'] < when:
+            prior = (claim['priceUsedAt'],'claimMark')
+        if pay < when:
+            prior = (pay,'settlement')
+        assert (u['lastSupportedTime'],u['lastSupportedPhase'])==prior
+    assert validate_chain(prepared,r)
+    return prepared,r
+
+
+@pytest.mark.parametrize('age',[M,172800000])
+@pytest.mark.parametrize('length',[1439,1440,1441])
+@pytest.mark.parametrize('delta',[-1,0,1])
+def test_j1_embargo(tmp_path,age,length,delta):
+    at = T+3*S
+    p = _private_break(T+18*M,at+delta,length,age)
+    expected = [('contraryNotice',at+max(0,delta),'support' if delta>0 else 'incoming')]
+    if length==1439:
+        expected = [('contraryNotice',END,'activation')] if age!=M else []
+    _check_private(p,tmp_path,expected)
+
+
+@pytest.mark.parametrize('notice',[14,16])
+@pytest.mark.parametrize('pay',[3*S-1,3*S,3*S+1,18*M,6*S])
+@pytest.mark.parametrize('halt',[False,True])
+def test_j1_cutoff(tmp_path,monkeypatch,notice,pay,halt):
+    from moex_execution import validate_chain,chain_execution,AccountError
+    from moex_execution.contracts import digest
+    from tools.pattern_lab.configuration_study.codec import encode,decode
+    p = _private_break(T+pay,T+notice*M,halt=17 if halt else None)
+    expected = [('contraryNotice',T+max(15,notice)*M,'support' if notice==16 else 'incoming')]*(pay>3*S)
+    prepared,r = _check_private(p,tmp_path,expected)
+    if not expected:
+        return
+    monkeypatch.setattr(chain_execution._Account,'run',lambda self:pytest.fail('executor called'))
+    assert validate_chain(prepared,decode(*encode(r)))
+    u = r['unavailable'].pop()
+    if halt and pay==6*S:
+        # Without the use at 15, proof used to reach the prospective halt.
+        u.update(seriesId=p.slots[1]['seriesId'],reason='unsupportedExecution:halt',dependency=None,
+                 detectedAt=T+17*M,detectedPhase='incoming',knownAt=T+14*M,start=T+17*M,end=T+18*M)
+        r['unavailable'].append(u)
+    r.pop('resultId')
+    r['resultId'] = digest(r)
+    with pytest.raises(AccountError,match='replay'):
+        validate_chain(prepared,decode(*encode(r)))
+
+
+@pytest.mark.parametrize('mode',['same','next','price','halt','haltZero','zero','later','early','end',
+                                 'short','long','atEnd','outside'])
+def test_j1_priority(tmp_path,mode):
+    x,end = T+3*S,T+6*S
+    pay = dict(same=x,next=x+1,early=T+18*M).get(mode,end)
+    notice = dict(same=x,next=x+1,price=T+16*M,later=T+18*M,early=None,end=None,
+                  atEnd=end,outside=end+1).get(mode,T+14*M)
+    halt = dict(halt=15,haltZero=15,later=17).get(mode)
+    p = _private_break(pay,notice,dict(short=1439,long=1441).get(mode,1440),halt=halt,
+                       zero=mode in ('zero','haltZero'),price=x if mode=='price' else None)
+    expected = []
+    if halt:
+        expected.append(('unsupportedExecution:halt',T+halt*M,'incoming'))
+    if mode=='zero':
+        expected.append(('zeroVolume',x,'incoming'))
+    if mode in ('later','next','price','atEnd'):
+        expected.append(('contraryNotice',notice,'support'))
+    if mode in ('short','long'):
+        expected.append(('contraryNotice',END,'activation') if mode=='short' else ('contraryNotice',x,'incoming'))
+    _check_private(p,tmp_path,expected)

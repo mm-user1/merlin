@@ -430,3 +430,34 @@ def test_h3_essential(tmp_path,mode):
     if mode=='essentialPending':
         assert r['cancellations']==[dict(id='SiH0',time=T+S,reason='unavailablePrefix')]
     assert validate_chain(prepared,r)
+
+
+@pytest.mark.parametrize('frozen',[False,True])
+def test_j1_reached_readiness(tmp_path,frozen):
+    from ._moex_chain import phase,revisions
+    from moex_execution import execute_chain,validate_chain
+    p = Case(3)
+    p.ds.pop()
+    p.x.pop()
+    p.x[0].update(usableAt=T+6*S,completionAt=T+6*S)
+    p.change(T+2*S,maxMarkAgeMs=M if frozen else 172800000)
+    p.rules[1]['expiry']['fixed'] = 275
+    end = T+1500*M
+    p.slots[2].update(eligibleAt=T+4*S,lastTradeEnd=end,snapshotAt=end)
+    c = p.items[2]['context']
+    c['coverage'][0]['end'] = c['assurance']['requestEnd'] = end
+    c['calendar']['dates'][0]['revisions'][0]['dateScope']['end'] = end
+    p.items[2]['rows'] = []
+    p.items[2] = revisions(p.items[2],[(T,True,[phase(T,T+4*S),phase(T+4*S,end,False)])])
+    p.notice('roster',T+3*S,T+3*S)
+    p.bundle['amendments'][0]['seriesId'] = p.slots[2]['seriesId']
+    prepared = p.prepare(tmp_path)
+    r = execute_chain(prepared)
+    assert r['activations'][1]['firstReadyAt']==(None if frozen else T+3*S)
+    assert r['activations'][1]['firstOpenAt']==T+2*S
+    assert r['supportedThrough']==(T+2*S+1 if frozen else T+3*S)
+    w = r['unavailable'][-1]
+    assert (w['reason'],w['start'],w['detectedPhase'])==('contraryNotice',T+3*S,'incoming')
+    assert r['dispositions'][-1]['status']=='unprocessed' and len(r['fills'])==1
+    assert r['states'][-1]['balance']==10725 and not r['policyFailures']
+    assert validate_chain(prepared,r)

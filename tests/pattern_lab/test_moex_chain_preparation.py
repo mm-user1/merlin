@@ -708,3 +708,425 @@ def test_h6_local_pair(tmp_path,mode):
     assert gap==dict(bucket=a,knownAt=T+4*M,reason=reason)
     gap['knownAt'] = T+6*M
     _refuse_change(prepared,doc,'calendar witness')
+
+
+def _derived(length,count=1,anchor=T+S):
+    p = Case()
+    y = anchor+count*length*M
+    end = y+2*S
+    p.extend((end-T)//S)
+    p.request.update(start=y,timeframeMinutes=length)
+    p.ds[0].update(targetId=f'{y-length*M}:{y}',originalRelease=y,emittedAt=y+S)
+    p.rows[:] = [dict(p.rows[0],timestamp=a,end=a+S,blockStart=anchor)
+                 for a in [*(anchor+i*length*M for i in range(count)),y+S]]
+    ctx = p.items[0]['context']
+    rev = ctx['calendar']['dates'][0]['revisions'][0]
+    ctx['assurance']['requestEnd'] = ctx['coverage'][0]['end'] = rev['dateScope']['end'] = end
+    if count==2:
+        p.slots[0]['readiness'] = [dict(feature='seed',seedAt=T,lookback=1)]
+    return p
+
+
+def _change_origin(prepared,index,clock,reason='definitionChanged',possible=False):
+    from moex_execution import PreparedChain
+    from moex_execution.contracts import bounded_json,digest,economic
+    doc = prepared.document()
+    target = doc['slices'][0]['targets'][index]
+    target['contradiction'] = None if clock is None else dict(start=target['start'],end=target['end'],
+                                                               knownAt=clock,reason=reason)
+    if possible:
+        doc['inputId'] = digest(economic(doc))
+        assert doc['inputId']!=prepared.document()['inputId'] and PreparedChain(bounded_json(doc)).document()==doc
+    else:
+        _refuse_change(prepared,doc,'target contradiction')
+
+
+@pytest.mark.parametrize('length',[60,120,240])
+@pytest.mark.parametrize('mode',['stable','gap','cut','refs','rename','overlap','both','latefirst','earlyUnknown',
+                                 'reconstruction','hiddenStart','hiddenNoStart'])
+def test_j2_definition(tmp_path,length,mode):
+    from moex_execution import execute_chain,validate_chain
+    p = _derived(length)
+    x,y,end = T+S,p.request['start'],p.request['end']
+    u = y+M
+    full = [phase(T,x,False),phase(x,end)]
+    other = deepcopy(full)
+    if mode in ('gap','cut','both','latefirst'):
+        other[0]['end'] -= M if mode=='cut' else 1
+    if mode.startswith('hidden'):
+        other.pop(0)
+    if mode=='latefirst':
+        p.request['start'] = y+S
+    if mode=='reconstruction':
+        p.items[0]['context']['calendar']['dates'][0]['revisions'][0]['components'] = full
+    else:
+        seq = [(T,True,full),(u,False,other),(u+M,True,full)]
+        if mode=='earlyUnknown':
+            seq = [(T,False,full[1:]),(u,True,full)]
+        p.items[0] = revisions(p.items[0],seq)
+        rs = p.items[0]['context']['calendar']['dates'][0]['revisions']
+        if mode in ('earlyUnknown','hiddenStart'):
+            rs[int(mode=='hiddenStart')]['dateScope']['start'] = x
+        if mode in ('refs','rename'):
+            rs[1]['sourceRefs'] = [] if mode=='refs' else ['new']
+        if mode in ('overlap','both'):
+            _second_date(p,u,x,x+M,False)
+    prepared,doc = _restored(p,tmp_path)
+    target, = doc['slices'][0]['targets']
+    lost = mode in ('gap','cut','refs','overlap','both','latefirst','hiddenNoStart')
+    why = 'constituentsUnsupported' if mode=='overlap' else 'definitionChanged'
+    assert target['contradiction']==(dict(start=x,end=y,knownAt=u,reason=why) if lost else None)
+    r = execute_chain(prepared)
+    assert len(r['fills'])==int(not lost) and r['finalEquity']==(None if lost else 11000)
+    if lost:
+        w, = r['unavailable']
+        assert (w['detectedAt'],w['knownAt'],w['reason'])==(y+S,u,'releasedTargetContradiction')
+    assert validate_chain(prepared,r)
+    if mode in ('earlyUnknown','latefirst'):
+        boundary = u+M if mode=='latefirst' else u
+        if mode=='earlyUnknown':
+            _change_origin(prepared,0,u-1,possible=True)
+        for t in (boundary,boundary+1):
+            _change_origin(prepared,0,t)
+    elif mode.startswith('hidden'):
+        _change_origin(prepared,0,None if lost else u,possible=True)
+    elif lost:
+        _change_origin(prepared,0,None)
+        _change_origin(prepared,0,u+1)
+        _change_origin(prepared,0,u,'definitionChanged' if mode=='overlap' else 'constituentsUnsupported')
+    else:
+        _change_origin(prepared,0,u)
+
+
+@pytest.mark.parametrize('index',[0,1])
+def test_j2_revision_refs(tmp_path,index):
+    p = _derived(60)
+    p.items[0] = revisions(p.items[0],[(T,True,[phase(T,T+S,False),phase(T+S,p.request['end'])])])
+    prepared,doc = _restored(p,tmp_path)
+    doc['slices'][0]['frames'][0]['schedule'][index]['sourceRefs'] = []
+    _refuse_change(prepared,doc,'schedule refs')
+
+
+@pytest.mark.parametrize('length',[60,120,240])
+@pytest.mark.parametrize('mode',['refs','gap','unknown'])
+def test_j2_release(tmp_path,length,mode):
+    from moex_execution import PreparedChain
+    from moex_execution.contracts import bounded_json,digest,economic
+    p = _derived(length)
+    y = p.request['start']
+    p.ds[0]['originalRelease'] = y+M
+    base = [phase(T,T+S,False),phase(T+S,p.request['end'])]
+    other = deepcopy(base)
+    if mode=='gap':
+        other[0]['end'] -= 1
+    if mode=='unknown':
+        other.pop(0)
+    p.items[0] = revisions(p.items[0],[(T,True,base),(y,False,other),(y+M,True,base)])
+    if mode=='refs':
+        p.items[0]['context']['calendar']['dates'][0]['revisions'][1]['sourceRefs'] = []
+    prepared,doc = _restored(p,tmp_path)
+    target, = doc['slices'][0]['targets']
+    assert target['availableAt']==y+M and target['contradiction'] is None
+    target['availableAt'] = y
+    if mode=='unknown':
+        doc['inputId'] = digest(economic(doc))
+        assert PreparedChain(bounded_json(doc)).document()==doc
+    else:
+        _refuse_change(prepared,doc,'target membership')
+
+
+@pytest.mark.parametrize('length',[60,120,240])
+@pytest.mark.parametrize('mode',['stable','before','after','shorten','support'])
+def test_j2_shared(tmp_path,length,mode):
+    from moex_execution import execute_chain,validate_chain
+    p = _derived(length,2,T)
+    y,end = p.request['start'],p.request['end']
+    t = y-1 if mode=='before' else y+1
+    full = [phase(T,end)]
+    changes = [(T,True,full)]
+    if mode in ('before','after'):
+        changes.extend([(t,False,full),(t+1,True,full)])
+    if mode=='shorten':
+        changes.extend([(t,True,[phase(T,y-1),phase(y-1,y,False),phase(y,end)]),(t+1,True,full)])
+    p.items[0] = revisions(p.items[0],changes)
+    if mode in ('before','after'):
+        p.items[0]['context']['calendar']['dates'][0]['revisions'][1]['dateScope'] = None
+    if mode=='support':
+        _second_date(p,t,T+length*M,T+length*M+M,False)
+    prepared,doc = _restored(p,tmp_path)
+    m = doc['slices'][0]
+    assert [v['availableAt'] for v in m['targets']]==[T+length*M,y]
+    assert [v['contradiction'] and v['contradiction']['knownAt'] for v in m['targets']]=={
+        'before':[t,None],'after':[t,t],'shorten':[None,t],'stable':[None,None],'support':[None,t]}[mode]
+    r = execute_chain(prepared)
+    assert len(r['fills'])==int(mode=='stable') and r['finalEquity']==(11000 if mode=='stable' else None)
+    if mode!='stable':
+        w, = r['unavailable']
+        assert (w['reason'],w['detectedAt'])==(
+            ('laterCalendarContradiction',t) if mode=='shorten' else ('releasedTargetContradiction',y+S))
+    assert validate_chain(prepared,r)
+    if mode=='stable':
+        _change_origin(prepared,0,y-1,possible=True)
+        _change_origin(prepared,0,y)
+        for i in (0,1):
+            _change_origin(prepared,i,y+1)
+    if mode=='after':
+        for i in (0,1):
+            _change_origin(prepared,i,None)
+    if mode=='support':
+        assert m['targets'][1]['contradiction']['reason']=='constituentsUnsupported'
+        _change_origin(prepared,0,t)
+        _change_origin(prepared,0,t+1,possible=True)
+
+
+@pytest.mark.parametrize('side',['left','right'])
+def test_j2_clipped(tmp_path,side):
+    frames = []
+    for mode in (['stable','missing'] if side=='left' else ['stable','missing','overlap']):
+        x = T if side=='left' else T+S
+        p = _derived(60,anchor=x)
+        p.extend(15)
+        anchor = T-60*M if side=='left' else x
+        y,end = x+60*M,T+75*M
+        for row in p.rows:
+            row['blockStart'] = anchor
+        ctx = p.items[0]['context']
+        rev = ctx['calendar']['dates'][0]['revisions'][0]
+        ctx['assurance'].update(requestStart=anchor-S,requestEnd=end)
+        rev['dateScope'].update(start=anchor-S,end=end)
+        ctx['coverage'][0].update(start=anchor-S,end=end)
+        if side=='left':
+            cov = ctx['coverage'][0]
+            ctx['coverage'] = [dict(cov,end=T-1),dict(cov,start=T)]
+        else:
+            p.slots[0]['lastTradeEnd'] = y-M
+        base = [phase(anchor-S,anchor,False),phase(anchor,end)]
+        other = deepcopy(base)
+        if mode=='missing':
+            other[int(side=='right')]['end'] = anchor-1 if side=='left' else y-M
+        p.items[0] = revisions(p.items[0],[(T,True,base),(y+M,False,other),(y+M+1,True,base)])
+        if mode=='overlap':
+            _second_date(p,y+M,y-M,y,False)
+        prepared,doc = _restored(p,tmp_path/mode)
+        m = doc['slices'][0]
+        frames.append(m['frames'])
+        loss = m['targets'][0]['contradiction']
+        assert (loss and loss['reason'])==dict(stable=None,missing='definitionChanged',
+                                              overlap='constituentsUnsupported')[mode]
+        if loss:
+            _change_origin(prepared,0,None,possible=True)
+    assert all(f==frames[0] for f in frames)
+
+
+def _fixed_witness(prepared,monkeypatch,reason,known):
+    from moex_execution import chain_execution,execute_chain,validate_chain
+    from moex_execution.contracts import digest
+    from tools.pattern_lab.configuration_study.codec import encode,decode
+    r = execute_chain(prepared)
+    w, = r['unavailable']
+    assert (w['reason'],w['knownAt'])==(reason,known)
+    with monkeypatch.context() as mp:
+        mp.setattr(chain_execution._Account,'run',lambda self:pytest.fail('executor called'))
+        assert validate_chain(prepared,decode(*encode(r)))
+        alt = deepcopy(r)
+        if reason=='unsupported' and w['detectedAt']==T:
+            alt['unavailable'].clear()
+        else:
+            alt['unavailable'][0]['knownAt'] = (known+1 if reason=='releasedTargetContradiction'
+                                                 else T+4*M if known!=T+4*M else T+6*M)
+        alt.pop('resultId')
+        alt['resultId'] = digest(alt)
+        with pytest.raises(AccountError,match='replay'):
+            validate_chain(prepared,decode(*encode(alt)))
+    return {k:x for k,x in r.items() if k not in ('inputId','bundleId','resultId')}
+
+
+@pytest.mark.parametrize('mode',['shift','partial','expanded'])
+def test_j3_true_start(tmp_path,mode,monkeypatch):
+    p = _daily('threeSpans')
+    p.request['start'] = T+5*S
+    p.ds[0]['emittedAt'] = T+27*M
+    t = T+26*M
+    base = [phase(T,T+5*S),phase(T+5*S,T+6*S,False)]
+    if mode=='expanded':
+        base = p.items[0]['context']['calendar']['dates'][0]['revisions'][0]['components']
+    new = deepcopy(base)
+    new[0]['start'] -= 1
+    p.items[0] = revisions(p.items[0],[(T,True,base),(t,True,new)])
+    p.items[0]['context']['calendar']['dates'][0]['revisions'][1]['dateScope']['start'] = T-1
+    if mode=='partial':
+        _second_date(p,t,T,T+24*M,False)
+    prepared,doc = _restored(p,tmp_path)
+    assert doc['slices'][0]['targets'][0]['contradiction']['reason']=='definitionChanged'
+    _fixed_witness(prepared,monkeypatch,'releasedTargetContradiction',t)
+    _change_origin(prepared,0,t,'constituentsUnsupported')
+
+
+@pytest.mark.parametrize('minutes',[5,1440])
+def test_j3_hidden_reason(tmp_path,minutes,monkeypatch):
+    frames,ledgers,ids = [],[],set()
+    for mode in (['plain','shift'] if minutes==5 else ['plain','shift','incomplete','early']):
+        p = _released_five('stable5') if minutes==5 else _daily('threeSpans')
+        end = T+(S if minutes==5 else 5*S)
+        p.request['start'] = end
+        t = end+M
+        if minutes==1440:
+            p.ds[0]['emittedAt'] = T+27*M
+        base = [phase(T,end),phase(end,T+6*S,False)]
+        if minutes==5:
+            base = p.items[0]['context']['calendar']['dates'][0]['revisions'][0]['components']
+        other = deepcopy(base)
+        other[0]['start'] -= int(mode=='shift')
+        when = t-int(mode=='early')
+        p.items[0] = revisions(p.items[0],[(T,True,base),(when,mode not in ('incomplete','early'),other)])
+        p.items[0]['context']['calendar']['dates'][0]['revisions'][1]['dateScope']['start'] = other[0]['start']
+        _second_date(p,t,T,end,False)
+        prepared,doc = _restored(p,tmp_path/mode)
+        m = doc['slices'][0]
+        frames.append(m['frames'])
+        ids.add(doc['inputId'])
+        why = 'constituentsUnsupported' if mode=='plain' else 'definitionChanged'
+        assert m['targets'][0]['contradiction']['reason']==why
+        ledgers.append(_fixed_witness(prepared,monkeypatch,'releasedTargetContradiction',when))
+        if mode=='plain':
+            _change_origin(prepared,0,t,possible=True)
+    assert all(f==frames[0] for f in frames) and len(ids)>=2 and ledgers[0]==ledgers[1]
+
+
+def _pieces(keys,missing):
+    p = Case()
+    del p.rows[1:]
+    p.ds.clear()
+    if missing:
+        p.items[0]['context']['coverage'][0]['end'] = T+4*M
+    changes = []
+    for i,key in enumerate(keys):
+        parts = [phase(T,T+2*M,'L' in key),phase(T+2*M,T+4*M,'M' in key),
+                 phase(T+4*M,T+S,'R' in key),phase(T+S,T+6*S)]
+        if 'X' in key:
+            parts.pop(2)
+        changes.append((T+i*3*M,'X' not in key,parts))
+    p.items[0] = revisions(p.items[0],changes)
+    for i,r in enumerate(p.items[0]['context']['calendar']['dates'][0]['revisions']):
+        r['sourceRefs'] = [str(i)]
+    _second_date(p,T,T,T+(4*M if any('X' in k for k in keys) else S),False)
+    return p
+
+
+@pytest.mark.parametrize('keys,missing,index,refuse',[
+    (['LMR','LMR'],False,1,True),(['LMR','LMR'],True,1,True),
+    (['LMR','L'],False,1,True),(['L','LMR'],False,0,True),
+    (['LR','M','LMR'],False,2,True),(['LMR','M','LR'],False,0,True),
+    (['L','LR','M'],True,1,False),(['M','LR','L'],True,1,False),
+    (['LM','LMR'],False,1,False),(['LM','LMR'],True,1,False),
+    (['','LR'],True,0,True),(['L','LX'],False,1,True),(['L','L'],False,0,True)],
+    ids=['twinTrue','twinFalse','subset','reverseSubset','union','reverseUnion','remainder','reverseRemainder',
+         'covered','missing','closed','unowned','tail'])
+def test_j4_prices(tmp_path,keys,missing,index,refuse):
+    from moex_execution import PreparedChain
+    from moex_execution.contracts import bounded_json,digest,economic
+    p = _pieces(keys,missing)
+    if keys==['L','L']:
+        p.retire(T+6*S)
+        p.x.clear()
+    prepared,doc = _restored(p,tmp_path)
+    ref,cov = 'calendar_reference_unavailable','coverage_unavailable'
+    rows = [f['dispositions'][0] for f in doc['slices'][0]['frames']]
+    assert [r['status'] for r in rows]==[cov if missing and 'R' in k or 'X' in k else ref for k in keys]
+    rows[index]['status'] = cov if rows[index]['status']==ref else ref
+    if refuse:
+        _refuse_change(prepared,doc,'row disposition')
+    else:
+        doc['inputId'] = digest(economic(doc))
+        assert PreparedChain(bounded_json(doc)).document()==doc
+
+
+def test_j4_private_alternatives(tmp_path,monkeypatch):
+    ids,ledgers = set(),[]
+    for missing in (False,True):
+        prepared,doc = _restored(_pieces(['LMR'],missing),tmp_path/str(missing))
+        ids.add(doc['inputId'])
+        row = doc['slices'][0]['frames'][0]['dispositions'][0]
+        assert row['status']==('coverage_unavailable' if missing else 'calendar_reference_unavailable')
+        ledgers.append(_fixed_witness(prepared,monkeypatch,'unsupported',T))
+    assert len(ids)==2 and ledgers[0]==ledgers[1]
+
+
+def _edge_case(mode):
+    whole = mode in ('whole','trailing')
+    p = _fragment('whole_intact' if whole else 'intact')
+    x,y = (T+2*S,T+3*S) if whole else (T+7*M,T+2*S)
+    if mode.startswith('clipped'):
+        p.slots[1]['lastTradeEnd'] = y
+    left = x-int(mode in ('right','none','moved','clippedEdge','clippedMiss'))
+    right = y+int(mode in ('left','none','moved','clippedMiss','pre'))
+    full = [phase(T,T+6*S)]
+    gap = [phase(T,left),phase(right,T+6*S)]
+    changes = [(T+(-1 if mode=='pre' else 4)*M,False,gap)]
+    if mode in ('partial','millisecond'):
+        edge = x+(1 if mode=='millisecond' else M)
+        changes = [(T+2*M,True,full),(T+3*M,False,[phase(T,x),phase(edge,T+6*S)]),(T+6*M,False,gap)]
+    if mode=='renew':
+        changes = [(T+2*M,True,full),(T+3*M,False,gap),(T+5*M,True,full),(T+6*M,False,gap)]
+    if mode=='moved':
+        changes.insert(0,(T+2*M,False,[phase(T,x),phase(y,T+6*S)]))
+    if mode=='trailing':
+        changes = [(T+4*M,False,[phase(T,x+M)])]
+    if mode=='restore':
+        changes.append((x,True,full))
+    if mode=='static':
+        changes = [(T+4*M,True,full)]
+        p.items[1]['context']['coverage'][0]['start'] = y
+    p.items[1] = revisions(p.items[1],changes)
+    ctx = p.items[1]['context']
+    for rev in ctx['calendar']['dates'][0]['revisions']:
+        if not rev['complete']:
+            rev['dateScope'] = None
+    if mode=='reconstruct':
+        ctx['calendar']['mode'] = 'reconstructedZeroLatency'
+        ctx['calendar']['dates'][0]['revisions'][0]['knownAt'] = None
+    if mode in ('earlier','later'):
+        _second_date(p,T+(2 if mode=='earlier' else 6)*M,T-2*S,T-S,True,1,'2019-12-31',y)
+    if mode=='split':
+        cov = ctx['coverage'][0]
+        ctx['coverage'] = [dict(cov,end=x+1),dict(cov,start=x+1,reason='other')]
+    return p
+
+
+@pytest.mark.parametrize('mode,known',[
+    ('both',4),('left',4),('right',4),('pre',-1),('earlier',2),('later',6),('none',None),('moved',None),
+    ('split',4),('partial',3),('millisecond',3),('renew',6),('restore',None),('whole',4),('trailing',4),
+    ('static',None),('reconstruct',None),('clippedEdge',4),('clippedMiss',None)])
+def test_j5_publication(tmp_path,mode,known,monkeypatch):
+    from moex_execution import PreparedChain,execute_chain
+    from moex_execution.contracts import bounded_json,digest,economic
+    prepared,doc = _restored(_edge_case(mode),tmp_path)
+    m = doc['slices'][1]
+    gap = m['calendarSupportLoss']
+    if mode=='restore':
+        assert gap is None and execute_chain(prepared)['completed']
+        return
+    when = T+known*M if known is not None else None
+    why = 'unknown' if mode=='trailing' else 'unsupported'
+    assert gap['reason']==why and gap['knownAt']==when
+    ledger = _fixed_witness(prepared,monkeypatch,why,when)
+    assert ledger['supportedThrough']==T+(10 if mode in ('whole','trailing') else 7)*M
+    if mode in ('earlier','later','clippedMiss'):
+        other = _edge_case('clippedEdge' if mode=='clippedMiss' else 'both').prepare(tmp_path/'other')
+        assert other.document()['slices'][1]['frames']==m['frames']
+    if known is not None:
+        gap['knownAt'] = None
+        if mode=='clippedEdge':
+            doc['inputId'] = digest(economic(doc))
+            assert PreparedChain(bounded_json(doc)).document()==doc
+        else:
+            _refuse_change(prepared,doc,'calendar witness')
+    if mode in ('partial','millisecond','renew'):
+        gap['knownAt'] = when-1
+        _refuse_change(prepared,doc,'calendar witness')
+    gap['knownAt'] = T+7*M
+    if mode in ('static','reconstruct'):
+        _refuse_change(prepared,doc,'reconstructed calendar publication' if mode=='reconstruct' else 'calendar witness')
+    else:
+        doc['inputId'] = digest(economic(doc))
+        assert PreparedChain(bounded_json(doc)).document()==doc
