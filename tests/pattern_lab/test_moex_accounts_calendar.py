@@ -131,3 +131,179 @@ def test_retained_raw_mxi_arithmetic_and_weekend_schedule():
         assert minutes==int(row['elapsedMinutes'])
         assert (minutes>=1440)==bool(row['flattenOpeningMSK'])
         assert minutes==({'launch index':610,'cancelled weekend':3310}[row['case']])
+
+
+_CHANGE = 'calendar assignment changed'
+_CLOSURE = 'stale physical closure'
+
+
+def _check_execution_read(root,key,start,end,expected=None,warm=None,notice=None):
+    from data_provider.errors import DataError
+    import hashlib
+
+    def hashes():
+        return {p:hashlib.sha256(p.read_bytes()).digest() for p in root.rglob('*') if p.is_file()}
+
+    before = hashes()
+    args = dict(start=start,end=end,warmupStart=warm)
+    with moex_data.read_session(root) as session:
+        ordinary = session.load_slice(key,**args,strict=False)
+        for ids in ((),[f'{T}:{T+STEP}']):
+            if expected:
+                cause,left,when = expected
+                with pytest.raises(DataError) as err:
+                    session.execution_context(key,**args,targetIds=ids,noticeEnd=notice)
+                assert err.value.error_code=='moex_causal_price_support'
+                assert str(err.value)==f'{key} [{left},{left+STEP}) {cause} at {when}'
+            else:
+                ctx = session.execution_context(key,**args,targetIds=ids,noticeEnd=notice)
+                assert ctx['readerIdentity']==ordinary.inputIdentity
+                assert all(r['knownAt'] is None or r['knownAt']<(notice or end)
+                           for day in ctx['context']['calendar']['dates'] for r in day['revisions'])
+    with moex_data.read_session(root) as session:
+        assert session.load_slice(key,**args,strict=False).inputIdentity==ordinary.inputIdentity
+        assert session.execution_context(key,start=T,end=T+STEP)['instrumentId']==key
+    assert hashes()==before
+
+
+@pytest.mark.parametrize('mode',['partial','whole','tie','restore','frozen','before','mature','empty','after'])
+def test_n1_collected(tmp_path,mode):
+    from ._moex_collect_helpers import Clock,Transport,request,minute
+    from ._moex_chain import Case
+    from data_provider import moex_collect,moex_update,moex_manifest
+    from data_provider.errors import DataError
+    from tools.pattern_lab.moex_accounts import prepare_chain
+    from moex_execution import execute_chain,validate_chain
+    a,b,end = T+STEP,T+2*STEP,T+3*STEP
+    reopening = mode in ('frozen','before','mature','empty')
+    opened = b if reopening else a
+    full = [phase(T,end)]
+    closed = [phase(T,a),phase(a,end,False)]
+    expected = None
+    if reopening:
+        when = b-500 if mode=='before' else b
+        changes = [(T,True,closed),(when,True,[phase(T,a),phase(a,b,False),phase(b,end)])]
+        if mode in ('frozen','before'):
+            expected = (_CLOSURE,b,b)
+    else:
+        when = dict(tie=b,after=b+1).get(mode,a+60000)
+        edge = b-60000 if mode=='partial' else a
+        changes = [(T,True,full),(when,True,[phase(T,edge),phase(edge,end,False)])]
+        if mode=='restore':
+            changes.append((when+1,True,full))
+        if mode!='after':
+            expected = (_CHANGE,a,when)
+    cal = revisions(market(scope=(T,end)),changes)['context']['calendar']
+    rows = [(T,101,5)]
+    if mode!='empty':
+        rows.extend([(opened,101,50),(opened+2*60000,94,15)])
+    feed = Transport([dict(minute(t,v),open=x,high=x,low=x,close=x) for t,x,v in rows],
+                     family='MXI',secId='MMH0')
+    req = request(tmp_path/'input',end=end,calendar=cal,family='MXI',secId='MMH0')
+    frozen = mode in ('frozen','before')
+    if frozen:
+        spec = json.loads(req.read_bytes())
+        spec['transport']['requestsPerSecond'] = .003125
+        spec['limits']['maxElapsedSeconds'] = 1500
+        req.write_text(json.dumps(spec),encoding='utf8')
+    root = tmp_path/'pack'
+    feed.borders = (T,end-60000)
+    moex_collect.collect(req,root,transport=feed,clock=Clock(b-1000 if frozen else T+10*H))
+    status = moex_update.verify(root)
+    assert status['integrity']=='verified'
+    if frozen or mode=='tie':
+        assert status['coverage']=='complete' and status['instruments'][0]['diagnostics']['excludedVolume']==65
+    key = moex_manifest.dated_id(feed.card)
+    stop = opened+STEP
+    d = decision(emittedAt=opened)
+    p = Case()
+    p.x.clear()
+    p.bundle['family'] = 'MXI'
+    p.slots[0].update(seriesId=key,secId='MMH0',tick='0.05',multiplier=10,tickValue=50,
+                      lastTradeEnd=end+STEP,snapshotAt=end+STEP)
+    p.rules[0].update(seriesId=key,longInitial=1200000,shortInitial=1200000,
+                      longMaintenance=900000,shortMaintenance=900000)
+    for k in ('entry','ordinary'):
+        p.rules[0][k]['fixed'] = 200
+    p.policy.update(capital=10000000,reserve=1000000,risk=dict(numerator=1,denominator=50))
+    p.request.update(start=opened,end=stop,decisions=[dict(d,instrumentId=key)])
+    single = lambda:prepare(root,key,start=opened,end=stop,warmupStart=T,policy=policy(),decisions=[d])
+    chain = lambda:prepare_chain(root,**p.request)
+    for route in (single,chain):
+        if expected:
+            with pytest.raises(DataError) as err:
+                route()
+            assert err.value.error_code=='moex_causal_price_support' and expected[0] in str(err.value)
+        else:
+            prepared_account = route()
+            if route is single:
+                result = checked(prepared_account)
+            else:
+                result = execute_chain(prepared_account)
+                assert validate_chain(prepared_account,result)
+            assert result['completed']
+            if mode=='empty':
+                assert not result['fills'] and result['diagnostic']['balance']==10000000
+            else:
+                assert [(f['time'],f['quantity'],f['fee']) for f in result['fills']]==[(opened,7,1400),(stop,7,1400)]
+                assert result['diagnostic']['balance']==9955200
+    _check_execution_read(root,key,opened,stop,expected,T)
+
+
+@pytest.mark.parametrize('mode',[
+    'suffix','hole','overlap','owner','anchor','subdivide','label','elsewhere','known','hidden',
+    'warm','short','long','alreadyClosed','independent','static','noClock','partialTail','otherReason',
+    'merged','edge','otherClock','sameBucket','earlierClosure','earlierChange','tie'])
+def test_n1_boundary(tmp_path,mode):
+    a,b,end = T+STEP,T+2*STEP,T+3*STEP
+    n = a+1
+    full = [phase(T,end)]
+    halt = [phase(T,b-1),phase(b-1,end,False)]
+    base = [phase(T,b),phase(b,end,False)] if mode=='alreadyClosed' else full
+    clock = dict(known=a,short=b+1,long=b+1,alreadyClosed=b+1,tie=b).get(mode,n)
+    alt = dict(hole=[phase(T,b-2),phase(b-1,end)],owner=[phase(T,a)],anchor=[phase(T-1,end)],
+               subdivide=[phase(T,a+1),phase(a+1,end,True,'different')],
+               label=[phase(T,end,True,'calendarClosed')],elsewhere=[phase(T,b)],
+               overlap=full,otherClock=full,earlierClosure=[phase(T,end-1),phase(end-1,end,False)]).get(mode,halt)
+    if mode in ('earlierChange','tie'):
+        alt = [phase(T,b-1),phase(b-1,b,False),phase(b,end)]
+    if mode=='earlierClosure':
+        clock = b+1
+    changes = [(T,True,base)]
+    if mode not in ('noClock','partialTail','otherReason','merged','edge','static'):
+        changes.append((clock,mode!='hole',alt))
+    item = market(prices=[(101,102,100,101)],scope=(T,end),spans=base)
+    if mode!='static':
+        item = revisions(item,changes)
+    ctx = item['context']
+    dates = ctx['calendar']['dates']
+    for rev in dates[0]['revisions']:
+        rev['dateScope'].update(start=rev['components'][0]['start'],end=rev['components'][-1]['end'])
+    if mode in ('owner','elsewhere','overlap','otherClock'):
+        left,right = dict(owner=(a,end),elsewhere=(b,end),overlap=(b-2,b-1),otherClock=(end,end+STEP))[mode]
+        extra = deepcopy(dates[0]['revisions'][-1])
+        extra.update(supersedes=None,components=[phase(left,right)])
+        extra['dateScope'].update(start=left,end=right)
+        dates.append(dict(tradingDate='2020-01-02',revisions=[extra]))
+    if mode!='independent':
+        ctx['assurance']['kind'] = 'providerRelativeReconstructed'
+    expected = None
+    if mode in ('suffix','hole','overlap','owner','anchor','warm','sameBucket','earlierChange','tie'):
+        expected = (_CHANGE,a,clock)
+    if mode=='long':
+        expected = (_CHANGE,b,b+1)
+    if mode in ('noClock','partialTail','otherReason','merged','edge','otherClock','sameBucket',
+                'earlierClosure','earlierChange','tie','static'):
+        left = b if mode in ('earlierChange','tie') else a
+        ctx['coverage'] = [dict(start=T,end=left,state='covered',reason='providerRelativeSparse'),
+                           dict(start=left,end=end,state='partialTail' if mode=='partialTail' else 'covered',
+                                reason='other' if mode=='otherReason' else 'calendarClosed')]
+        if mode=='edge':
+            ctx['coverage'][1]['start'] = b-1
+        if mode in ('noClock','merged','edge','otherClock','earlierClosure'):
+            opening = b if mode=='merged' else a
+            expected = (_CLOSURE,opening,opening)
+    start = b if mode in ('warm','hidden','merged') else a
+    stop = end if mode in ('long','alreadyClosed','warm','hidden','merged','earlierClosure','earlierChange','tie') else b
+    root,key = published(tmp_path/'pack',item)
+    _check_execution_read(root,key,start,stop,expected,T if mode=='warm' else None,end if mode=='short' else None)

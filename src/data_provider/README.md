@@ -13,6 +13,27 @@ execution permit. [MOEX accounts](../../tools/pattern_lab/moex_accounts/README.m
 project opening-time eligibility and supply explicit financial scenarios; the
 provider does not certify reference-only financial cards as execution policy.
 
+For collector assurance `providerRelativeReconstructed` with
+`evidencedAnnouncements`, the accessor checks the original calendar
+before clipping notices. A whole, uniquely eligible five-minute opening
+must retain its date and block throughout the bucket under every grouped
+announcement after opening through bucket end, including the read cutoff.
+Even a temporary change can hide discarded or quarantined prints.
+A stable eligible opening must also have no overlap with physical
+`covered/calendarClosed` coverage. The acquisition may have frozen
+before a reopening. This exact v3 pair is negative evidence only.
+Ordinary validation cannot authenticate arbitrarily relabelled coverage.
+
+Either conflict raises DataError with code `moex_causal_price_support`,
+the dated instrument, UTC millisecond interval and detection time.
+A change takes precedence within its bucket and reports the first
+offending notice. A stale closure reports the opening. The earliest
+detection wins, with ties going to the earlier bucket. This refuses
+the whole execution read, including warmup and rounded chain price
+bounds, even with no orders or an earlier loss of support. A longer
+notice horizon does not extend the price check. Ordinary strict and
+diagnostic slices keep their existing behavior.
+
 The accessor optionally accepts bounded `targetIds` and returns `targetEvidence`
 for just those released origins. `moex_calendar.evaluate(..., releaseEvidence=)`
 can fill caller-owned empty ID slots from its existing release/conflict loop:
@@ -386,8 +407,9 @@ regular files retain `missing_data_root`; missing parents retain
 dated roster. Acquisition alone accepts injectable `transport`, `clock` and
 `progress` for offline testing. `moex_update.verify(root)`, `recover(root)` and
 `abort(root)` are offline. Each public operation holds the persistent exclusive
-`.pack-lock`, including network fetching. Readers never download data. All current
-Merlin, Strategy Lab and Pattern Lab account/study consumers still reject MOEX.
+`.pack-lock`, including network fetching. Readers never download data. The dedicated Pattern Lab MOEX account APIs
+accept guarded inputs. Merlin, Strategy Lab and the crypto study and account
+routes continue to reject MOEX.
 
 The Pattern Lab CLI exposes these as `python -B -m tools.pattern_lab moex-data`:
 

@@ -5,6 +5,32 @@ fixed-RUB chain for one family at a time (chain v1). Both use the guarded v3
 market reader and the existing one/two-worker path. Configuration Study,
 Strategy Screen, crypto accounts and reports keep their own admission rules.
 
+## Calendar and price support
+
+Both preparations can raise provider DataError
+(`moex_causal_price_support`) before simulation. For collector-derived
+`providerRelativeReconstructed` histories with `evidencedAnnouncements`,
+the reader checks each whole eligible five-minute opening against
+grouped calendar notices through bucket end, including the exclusive
+cutoff. A change to date, block or whole-bucket eligibility can have
+discarded prices, even if later reversed. It reports the first change.
+A stable eligible opening overlapping physical `covered/calendarClosed`
+indicates stale closure evidence and reports the opening instead.
+Times and bucket bounds are UTC milliseconds. A calendar label alone
+does not establish coverage. This check relies on the v3 collector
+convention and cannot authenticate relabelled data.
+
+One conflict rejects the whole read, including consumed warmup and
+rounded chain price bounds. There is no partial ledger, even without
+orders or after earlier unsupported time. Extending an account by an
+apparently empty bucket can therefore prevent a run that previously
+retained an exit. The check cannot recover trades or establish that a
+fill occurred. A longer notice horizon alone adds no price buckets.
+On admitted reads the usual cutoff, supported prefix, empty and
+zero-volume rules still apply. Independent synthetic prices and static
+reconstructed calendars retain their existing assumptions. Reprepare
+affected experiments from source before relying on them.
+
 ## Fixed-RUB chains
 
 Run a bounded offline example from a script in the repository root. Supply a

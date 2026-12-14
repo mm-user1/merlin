@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
+from itertools import chain
 import hashlib
 from numbers import Integral, Real
 from pathlib import Path
@@ -199,6 +200,65 @@ def _check_pending(root):
     return path
 
 
+def _assignments(context, clock, start, end):
+    """Project calendar ownership alone, merging harmless label boundaries."""
+    neutral = [dict(start=start, end=end, state="covered", reason="neutral")]
+    parts = calendar.segments(calendar.snapshot(context, clock), neutral, start, end)
+    return calendar.clipped(parts, start, end, ("eligible", "tradingDate", "blockStart"))
+
+
+def _check_price_support(context, instrument, start, end):
+    cal = context["calendar"]
+    if context["assurance"]["kind"] != "providerRelativeReconstructed" or cal["mode"] != "evidencedAnnouncements":
+        return
+
+    step = meta.STEP
+    clocks = sorted({r["knownAt"] for day in cal["dates"] for r in day["revisions"]
+                     if start < r["knownAt"] <= end})
+
+    def refuse(a, reason, detected):
+        meta.fail(f"{instrument} [{a},{a+step}) {reason} at {detected}", "moex_causal_price_support")
+
+    # A clock at bucket end can already have changed the physical assignment.
+    # The first such change takes precedence over stale closure in that bucket.
+    changed_at = None
+    limit = end
+    for clock in clocks:
+        a = (clock-1)//step*step
+        opening = _assignments(context, a, a, a+step)
+        if len(opening) == 1 and opening[0]["eligible"] and opening != _assignments(context, clock, a, a+step):
+            changed_at = clock
+            limit = a
+            break
+
+    # Only earlier buckets can beat that detection. Between successive
+    # opening snapshots, intersect whole eligible buckets with physical closures.
+    closures = (p for p in context["coverage"] if start < p["end"] and p["start"] < limit
+                and p["state"] == "covered" and p["reason"] == "calendarClosed")
+    closed = next(closures, None)
+    # Round up each notice to the first opening whose view includes it.
+    left = start
+    for t in chain(clocks, (limit,)):
+        if closed is None or left >= limit:
+            break
+        right = min(limit, (t+step-1)//step*step)
+        if left < right and closed["start"] < right:
+            for part in _assignments(context, left, left, right):
+                if not part["eligible"]:
+                    continue
+                first = (part["start"]+step-1)//step*step
+                while closed and closed["end"] <= first:
+                    closed = next(closures, None)
+                if closed is None:
+                    break
+                a = max(first, closed["start"]//step*step)
+                if a+step <= part["end"]:
+                    refuse(a, "stale physical closure", a)
+        left = right
+    if changed_at is not None:
+        refuse(limit, "calendar assignment changed", changed_at)
+
+
 class _Session:
     def __init__(self, root, guard):
         self.root, self.guard, self.active = root, guard, True
@@ -287,6 +347,7 @@ class _Session:
                                               start=warmup, end=end), context, entry['card'])
         horizon = end if noticeEnd is None else noticeEnd
         meta.require(type(horizon) is int and end <= horizon <= meta.MAX_STAMP, "notice horizon")
+        _check_price_support(context, instrumentId, warmup, end)
         causal = deepcopy(context)
         for day in causal['calendar']['dates']:
             day['revisions'] = [r for r in day['revisions'] if r['knownAt'] is None or r['knownAt'] < horizon]
