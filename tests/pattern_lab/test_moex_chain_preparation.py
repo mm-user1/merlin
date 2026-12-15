@@ -1430,3 +1430,125 @@ def test_k2_omission(tmp_path,mode):
         _change_origin(prepared,0,T+26*M+1,possible=True)
     if mode=='clipped':
         assert frames[0]['segments'][-1]['end']==T+6*S
+
+
+def _five_pair(mode,offset=0):
+    p = _derived(5,2,T)
+    x,y,z,end = T+S,T+2*S,T+3*S,T+5*S
+    p.request['end'] = end
+    p.slots[0].update(lastTradeEnd=end+S,snapshotAt=end+S)
+    p.x.clear()
+    p.policy.update(capital=12000,reserve=500)
+    for charge in ('entry','synthetic'):
+        p.rules[0][charge]['fixed'] = 25
+    p.ds[0].update(bandLow=112,bandHigh=112,stop=85,target=140)
+    p.slots[0]['readiness'][0]['lookback'] = 2
+    for i,price in enumerate((109,111,112)):
+        p.bar(i,price,116 if i==2 else price,price,116 if i==2 else price)
+        p.rows[i]['blockStart'] = T-offset
+    ctx = p.items[0]['context']
+    ctx['assurance']['requestEnd'] = ctx['coverage'][0]['end'] = end
+    run = [phase(T-offset,end)]
+    hidden = mode not in ('mask','shift','clip','clipCut','priorMask','lone')
+    if hidden:
+        p.request['start'] = z
+        changes = [(T,None,run)]
+        if mode in ('early','joint','truncate'):
+            t = y-1 if mode=='early' else y+1
+            right = x if mode=='truncate' else T+M
+            changes += [(t,None,[phase(T-offset,right),phase(right,end,False)]),(t+1,None,run)]
+        if mode=='scope':
+            changes.append((y+1,True,run))
+        if mode in ('date','start'):
+            changes = [(T,None,[phase(T,x)])]
+            if mode=='start':
+                run = [phase(T,x,False),phase(x,end)]
+                for r in p.rows[1:]:
+                    r['blockStart'] = x
+            else:
+                for r in p.rows[1:]:
+                    r['tradingDate'] = '2020-01-02'
+                run = [phase(end,end+S,False)]
+            changes.append((y,None,run))
+        _calendar(p,*changes,(y+413,None,[dict(q,reason='restated') for q in run]))
+        if mode=='date':
+            _second_date(p,y,T,end,True)
+        if mode in ('delay','expiry'):
+            a,b = (T,y+9) if mode=='delay' else (y+1,y+2)
+            _calendar(p,(a,True,[phase(x,y,False)]),(b,True,[phase(end,end+1,False)]),day='2020-01-02')
+            if mode=='delay':
+                p.ds[0]['originalRelease'] = b
+    else:
+        p.rows[-1]['blockStart'] = z
+        if mode.startswith('clip'):
+            p.slots[0]['lastTradeEnd'] = y-1
+        if mode=='lone':
+            p.rows.pop(0)
+            p.slots[0]['readiness'][0]['lookback'] = 1
+        def spans(left,right):
+            return [phase(left,right),phase(right,z,False),phase(z,end)]
+        prior = mode=='priorMask'
+        clock = y+1+int(prior)
+        alt = spans(T-317 if mode=='shift' else T,y-int(mode=='clipCut'))
+        _calendar(p,(T,True,spans(T,y)),(clock,None,alt))
+        mask = [(y+1,True,[phase(T,x,False)])] if prior else []
+        _calendar(p,*mask,(clock,True,[phase(T,y,False)]),day='2020-01-02')
+    return p
+
+
+@pytest.mark.parametrize('offset',[0,83])
+@pytest.mark.parametrize('delta',[-1,0,1,412,413])
+def test_k5a_prefix(tmp_path,offset,delta):
+    from moex_execution import PreparedChain
+    from moex_execution.contracts import bounded_json
+    p = _five_pair('stable',offset)
+    prepared,doc = _restored(p,tmp_path)
+    r = p.run(tmp_path)
+    y = T+2*S
+    assert doc['slices'][0]['frames'][0]['knownAt']==y+413
+    assert [(f['price'],abs(f['quantity'])) for f in r['fills']]==[(112,1),(116,1)]
+    assert r['trades'][0]['gross']==400 and r['diagnostic']['fees']==50 and r['finalEquity']==12350
+    doc['slices'][0]['targets'][0]['contradiction'] = dict(start=T,end=T+S,knownAt=y+delta,reason=_DEFINITION)
+    with pytest.raises(AccountError):
+        PreparedChain(bounded_json(doc))
+    _change_origin(prepared,0,y+delta,possible=delta<0)
+
+
+@pytest.mark.parametrize('mode',['early','joint','truncate','delay','expiry','date','start','scope'])
+def test_k5a_requirement(tmp_path,mode):
+    p = _five_pair(mode)
+    prepared,doc = _restored(p,tmp_path)
+    y = T+2*S
+    a,b = doc['slices'][0]['targets']
+    r = p.run(tmp_path)
+    if mode in ('early','joint','truncate','date','start','expiry'):
+        assert r['finalEquity'] is None and not r['fills']
+        assert r['unavailable'][0]['reason']=='releasedTargetContradiction'
+    else:
+        assert r['finalEquity']==12350
+    if mode=='delay':
+        assert b['availableAt']==y+9
+        _change_origin(prepared,0,y+8,possible=True)
+        _change_origin(prepared,0,y+9)
+    elif mode=='expiry':
+        assert b['contradiction']['reason']==_SUPPORT
+        _change_origin(prepared,0,y+2,possible=True)
+        _change_origin(prepared,0,y+1)
+    elif mode=='joint':
+        _change_origin(prepared,1,y+1,_SUPPORT)
+        _change_origin(prepared,0,y+1,_SUPPORT,possible=True)
+    elif mode=='scope':
+        assert not a['contradiction'] and not b['contradiction']
+        _change_origin(prepared,1,y+1,possible=True)
+
+
+@pytest.mark.parametrize('mode,index',[('mask',0),('mask',1),('shift',0),('shift',1),
+                                       ('clip',0),('clip',1),('clipCut',1),('priorMask',1),('lone',0)])
+def test_k5b_masked_start(tmp_path,mode,index):
+    p = _five_pair(mode)
+    prepared,doc = _restored(p,tmp_path)
+    loss = doc['slices'][0]['targets'][index]['contradiction']
+    assert loss['reason']==(_DEFINITION if mode in ('shift','clipCut') else _SUPPORT)
+    assert all(w['reason']!='missingWarmup' for w in p.run(tmp_path)['unavailable'])
+    possible = mode in ('priorMask','lone','clipCut') or mode=='clip' and index==1
+    _change_origin(prepared,index,loss['knownAt'],_SUPPORT if loss['reason']==_DEFINITION else _DEFINITION,possible)

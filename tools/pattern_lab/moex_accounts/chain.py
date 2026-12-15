@@ -32,6 +32,59 @@ def _calendar_only(session, sid, end):
     return dict(rows=[], context=context, readerIdentity=identity, card=entry['card'])
 
 
+def _warmup_evidence(m, coverage, begin, stop):
+    """Keep only the physical distinctions lost when normalizing schedule views."""
+    seed = chain.history_start(m,begin,stop)
+    collector = chain.collector_calendar(m)
+    remaining = c.MAX_BYTES
+    for frame in m['frames']:
+        parts = frame['segments']
+        for p in parts:
+            if p['reason'] in chain.MARKERS:
+                p['reason'] = 'sourceReason'
+        ambiguous = any(p['state']=='ambiguous' for p in parts)
+        if seed == begin or not (collector or ambiguous):
+            continue
+        required = chain._schedule(frame)[1] if ambiguous else []
+        result = []
+        i = 0
+        for p in parts:
+            cursor = p['start']
+
+            def emit(end,reason):
+                nonlocal cursor,remaining
+                if end <= cursor:
+                    return
+                if result and result[-1]['start'] >= p['start'] and result[-1]['reason']==reason:
+                    result[-1]['end'] = end
+                else:
+                    # Lower bound before allocating a split. The enclosing
+                    # slice and document still have exact byte checks.
+                    remaining -= 80+len(reason)
+                    c.require(remaining >= 0 and len(result)<c.MAX_ROWS,'warmup projection bound')
+                    result.append(dict(p,start=cursor,end=end,reason=reason))
+                cursor = end
+
+            for a,b in chain.history_pieces(p,required,seed,begin):
+                while a < b:
+                    while i < len(coverage) and coverage[i]['end'] <= a:
+                        i += 1
+                    span = coverage[i] if i < len(coverage) else None
+                    if not span or span['start'] > a:
+                        right = min(b,span['start']) if span else b
+                        missing,closed = True,False
+                    else:
+                        right = min(b,span['end'])
+                        missing = span['state']!='covered'
+                        closed = collector and not missing and span['reason']=='calendarClosed'
+                    if closed or missing and p['state']=='ambiguous':
+                        emit(a,p['reason'])
+                        emit(right,chain.PHYSICAL_CLOSURE if closed else chain.MASKED_GAP)
+                    a = right
+            emit(p['end'],p['reason'])
+        frame['segments'] = result
+
+
 def _project(session, slot, active, start, end, timeframe, ds, price):
     sid, support, warm = slot['seriesId'], slot['support'], slot['warmupStart']
     left, right = chain.bounds(slot,start,end,active,warm)
@@ -85,6 +138,7 @@ def _project(session, slot, active, start, end, timeframe, ds, price):
     frames = _frames(raw,start,min(end,slot['snapshotAt']),min(warm,a),notice_end=end,
                      trade_end=slot['lastTradeEnd'],active=active)
     m['frames'] = frames
+    _warmup_evidence(m,context['coverage'],a,b)
     issue = chain.first_gap(m,a,b)
     if issue:
         m['calendarSupportLoss'] = _loss_witness(raw,*issue)

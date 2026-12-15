@@ -1,3 +1,4 @@
+from copy import deepcopy
 import pytest
 from ._moex_chain import Case, T, S, M, break_case
 from moex_execution import AccountError
@@ -461,3 +462,409 @@ def test_j1_reached_readiness(tmp_path,frozen):
     assert r['dispositions'][-1]['status']=='unprocessed' and len(r['fills'])==1
     assert r['states'][-1]['balance']==10725 and not r['policyFailures']
     assert validate_chain(prepared,r)
+
+
+def _seed_case(mode):
+    """CR switch with hourly observations at 0, 2 and 3, then an executable row."""
+    from data_provider.moex_manifest import dated_id
+    from ._moex_helpers import phase, revisions, H
+    p = Case(2)
+    x,y,a,end = T+H,T+2*H,T+3*H,T+5*H+S
+    p.request.update(end=end,timeframeMinutes=60)
+    p.policy.update(capital=200000,reserve=10000,risk=dict(numerator=1,denominator=5))
+    p.bundle['family'] = 'CR'
+    for i,(item,slot) in enumerate(zip(p.items,p.slots)):
+        card = item['card']
+        card.update(family='CR',secId=('CRH0','CRM0')[i])
+        card['units']['price'] = 'RUBPerCNY'
+        finish = end+S if i else a
+        slot.update(seriesId=dated_id(card),secId=card['secId'],tick='0.001',multiplier=1000,tickValue=100,
+                    snapshotAt=finish,lastTradeEnd=finish)
+        ctx = item['context']
+        rev = ctx['calendar']['dates'][0]['revisions'][0]
+        ctx['assurance']['requestEnd'] = ctx['coverage'][0]['end'] = rev['dateScope']['end'] = end
+        rev['components'] = [phase(T,end)]
+        item['rows'] = item['rows'][:1]
+    sid = slot['seriesId']
+    p.rules.pop()
+    p.rules[0].update(seriesId=sid,longInitial=80000,shortInitial=80000,longMaintenance=40000,shortMaintenance=40000)
+    for charge in ('entry','synthetic'):
+        p.rules[0][charge]['fixed'] = 25
+    p.x[:] = [dict(p.x[0],seriesId=p.slots[0]['seriesId'],finalToken='12',observedAt=a,usableAt=a,completionAt=a)]
+    p.ds.pop()
+    p.ds[0].update(instrumentId=sid,targetId=f'{a}:{a+H}',originalRelease=a+H,emittedAt=a+H,
+                   bandLow=12,bandHigh=12,stop='11.9',target='12.1')
+    slot['readiness'] = [dict(feature='recursive',seedAt=T,lookback=3)]
+    if mode=='initial':
+        p.request['start'] = a
+        p.items.pop(0)
+        p.slots.pop(0)
+        p.x.clear()
+    if mode in ('short','shortGap','fourth'):
+        slot['readiness'][0]['lookback'] = 4
+        if mode=='fourth':
+            p.ds.append(dict(p.ds[0],id='later',targetId=f'{a+H}:{a+2*H}',originalRelease=a+2*H,emittedAt=a+2*H))
+        else:
+            p.request['end'] = a+H+S
+    if mode in ('cross','none'):
+        p.ds.clear()
+    if mode=='reseed':
+        slot['readiness'][0].update(seedAt=y,lookback=2)
+    if mode=='multi':
+        slot['readiness'][0].update(seedAt=y,lookback=2)
+        slot['readiness'].append(dict(feature='z',seedAt=x+37,lookback=2))
+    if mode=='featuresOff':
+        slot['readiness'].clear()
+    if mode=='explicit':
+        slot['support'] = 'missingWarmup'
+        p.ds.clear()
+    if mode=='emptyWindow':
+        slot['lastTradeEnd'] = a
+        p.ds.clear()
+    if mode in ('closed','tail','hole','bothClosed'):
+        edge = x+S if mode=='tail' else x
+        rev.update(components=[phase(T,edge),phase(edge,y,False),phase(y,end)])
+        if mode=='hole':
+            rev.update(complete=False,components=[phase(T,x),phase(y-S,y,False),phase(y,end)])
+    def candle(t,price=12,block=T):
+        return dict(p.rows[0],timestamp=t,end=t+S,blockStart=block,open=12,low=12,close=price,high=price,
+                    positiveVolumeOpen=12,positiveVolumeLow=12,positiveVolumeHigh=price,positiveVolumeClose=price)
+    p.items[0]['rows'] = [candle(T)]
+    anchor = y if len(rev['components'])>1 else T
+    item['rows'] = [candle(T),candle(y,block=anchor),candle(a,block=anchor),
+                    candle(a+H,12 if mode=='fourth' else 12.01,anchor),candle(a+2*H,12.01,anchor)]
+    if mode=='observed':
+        item['rows'].insert(1,candle(x+S))
+    if mode in ('mask','maskPart','bothClosed','coveredMask','oneOwner','collision'):
+        other = deepcopy(rev)
+        other.update(components=[phase(x,y,mode not in ('bothClosed','oneOwner'))])
+        other['dateScope'].update(start=x,end=y)
+        ctx['calendar']['dates'].append(dict(tradingDate='2020-01-02',revisions=[other]))
+    if mode.startswith('convert'):
+        from decimal import Decimal
+        from data_provider.moex_collect import convert
+        clock = dict(convertOpen=x-S,convertEmpty=x-S,convertLate=x+1,convertAt=a,convertBeyond=end)[mode]
+        def hours(edge):
+            return [phase(T,edge),phase(edge,y,False),phase(y,end)]
+        item = p.items[-1] = revisions(item,[(T,True,hours(x-S)),(clock,True,hours(x))])
+        ctx = item['context']
+        ctx['assurance']['kind'] = 'providerRelativeReconstructed'
+        ticks = [(T,'12',5),(x-M,'12.50',13),(y,'12',5),(a,'12',5),(a+H,'12',5),(end-M,'12.01',5)]
+        if mode=='convertEmpty':
+            ticks.pop(1)
+        minutes = [(t,*(Decimal(price),)*4,v) for t,price,v in ticks]
+        item['rows'],ctx['coverage'],counts,*_ = convert(minutes,ctx['calendar'],card,T,end,(T,end),end+86400000)
+        assert counts['excludedVolume']==(0 if mode in ('convertOpen','convertEmpty') else 13)
+        return p
+    if mode in ('ms','maskPart'):
+        x = y-1
+    if mode=='cross':
+        x,y = a-1,a+1
+    state = 'covered' if mode in ('empty','observed','short','fourth','coveredMask','collision','static') else 'unknown'
+    if mode in ('partialTail','mixedUnresolved'):
+        state = mode
+    def span(l,r,s='covered',why='basis'):
+        return dict(start=l,end=r,state=s,reason=why)
+    ctx['coverage'] = [span(T,x),span(x,y,state),span(y,end)]
+    if mode=='omit':
+        ctx['coverage'].pop(1)
+    if mode=='split':
+        ctx['coverage'][1:2] = [span(x,x+1,'unknown'),span(x+1,x+2,'partialTail'),span(x+2,y-1),span(y-1,y,'unknown')]
+    if mode=='collision':
+        ctx['coverage'][0]['reason'] = 'n2MaskedGap'
+        ctx['coverage'][-1]['reason'] = 'n2PhysicalClosure'
+    if mode=='static':
+        ctx['coverage'][0]['reason'] = 'calendarClosed'
+        ctx['assurance']['kind'] = 'providerRelativeReconstructed'
+    return p
+
+
+@pytest.mark.parametrize('mode',[
+    'full','ms','omit','partialTail','mixedUnresolved','initial','none','cross','multi','shortGap','tail',
+    'mask','maskPart','oneOwner','split','convertLate','convertAt','convertOpen','convertEmpty','convertBeyond',
+    'empty','observed','closed','hole','bothClosed','coveredMask','collision','static','reseed','featuresOff',
+    'emptyWindow','explicit','short','fourth'])
+def test_n2_required_interval(tmp_path,mode):
+    from ._moex_helpers import H
+    from moex_execution import PreparedChain,execute_chain,validate_chain
+    from tools.pattern_lab.configuration_study.codec import encode,decode
+    p = _seed_case(mode)
+    prepared = p.prepare(tmp_path)
+    assert prepared.raw==p.prepare(tmp_path).raw
+    m = prepared.document()['slices'][-1]
+    r = execute_chain(prepared)
+    restored = PreparedChain(prepared.raw)
+    assert r==execute_chain(restored) and validate_chain(restored,decode(*encode(r)))
+    x,y,a = T+H,T+2*H,T+3*H
+    if mode in ('short','fourth'):
+        assert r['dispositions'][0]['reason']=='notReady'
+        assert m['readiness'][0]['observed']==(4 if mode=='fourth' else 3)
+    if mode.startswith('convert'):
+        from data_provider.moex_data import load_slice
+        bars = load_slice(tmp_path/'chain',m['seriesId'],start=a,end=p.request['end'],warmupStart=T,timeframeMinutes=60).bars
+        if mode!='convertBeyond':
+            first = bars.iloc[0]
+            assert (first.volumeContracts,first.close)==((18,12.5) if mode=='convertOpen' else (5,12))
+    if mode in ('short','emptyWindow','convertBeyond'):
+        assert r['completed'] and not r['fills'] and r['finalEquity']==200000
+    elif mode in ('empty','observed','closed','hole','bothClosed','coveredMask','collision','static','reseed',
+                  'featuresOff','fourth','convertOpen','convertEmpty'):
+        assert r['completed'] and r['finalEquity']==201900
+        assert (r['trades'][0]['quantity'],r['trades'][0]['gross'],r['trades'][0]['fees'])==(2,2000,100)
+    else:
+        w, = r['unavailable']
+        assert w['reason']=='missingWarmup' and w['seriesId']==m['seriesId']
+        assert (w['detectedAt'],w['detectedPhase'],w['affectedPhase'])==(a,'activation','activation')
+        assert not r['fills'] and not r['diagnostic']['fees'] and r['finalEquity'] is None
+        assert all(v['seriesId']!=m['seriesId'] for v in r['activations'])
+        if mode=='explicit':
+            assert w['knownAt'] is None and w['start']==w['end']==a
+            return
+        assert m['support']=='present'
+        left,right = dict(ms=(y-1,y),maskPart=(y-1,y),cross=(a-1,a),multi=(x+37,y),
+                          tail=(x,x+S),split=(x,x+2),convertLate=(x-S,x),convertAt=(x-S,x)).get(mode,(x,y))
+        assert (w['start'],w['end'],w['knownAt'])==(left,right,dict(convertLate=x+1,convertAt=a).get(mode,0))
+        assert all(w[k] is None for k in ('decisionId','targetId','dependency'))
+
+
+def _notice_case(mode):
+    from ._moex_helpers import phase, revisions
+    x,y,z,end = T+S,T+2*S,T+3*S,T+8*S
+    retired = mode in ('retired','snapshot')
+    p = Case(3 if retired else 2)
+    p.request['end'] = end
+    p.policy['capital'] = 12000
+    for i,(item,slot,rule,expiry,d) in enumerate(zip(p.items,p.slots,p.rules,p.x,p.ds)):
+        finish = z if not i else T+6*S if i==1 and retired else end+S
+        slot.update(lastTradeEnd=finish,snapshotAt=finish)
+        expiry.update(finalToken='116',usableAt=finish,completionAt=finish,observedAt=finish)
+        for k in ('entry','expiry','ordinary','synthetic'):
+            rule[k]['fixed'] = 25
+        d.update(bandLow=112,bandHigh=112,stop=85,target=140)
+        ctx = item['context']
+        rev = ctx['calendar']['dates'][0]['revisions'][0]
+        ctx['assurance']['requestEnd'] = ctx['coverage'][0]['end'] = rev['dateScope']['end'] = end
+        rev['components'][0]['end'] = end
+        item['rows'] = [dict(p.rows[0],timestamp=t,end=t+S,blockStart=z if i==1 and t>=z else T,
+                             open=112,high=112,low=112,close=112,positiveVolumeOpen=112,positiveVolumeHigh=112,
+                             positiveVolumeLow=112,positiveVolumeClose=112)
+                        for t in range(T,min(end,finish),S) if i!=1 or t==T or t>=z and (t!=z+S or mode!='pending')]
+    p.x.pop()
+    p.ds[:] = p.ds[:2]
+    p.ds[1].update(targetId=f'{z}:{z+S}',originalRelease=z+S,emittedAt=z+S)
+    b = p.slots[1]
+    b['readiness'] = [dict(feature='seed',seedAt=T,lookback=2)]
+    private = mode in ('hold','holdOK','holdLater','payTie','public','stopped')
+    if private or mode in ('settled','blocked'):
+        if mode!='settled':
+            due = z+2*M if mode=='payTie' else end
+            p.x[0].update(observedAt=due,usableAt=due,completionAt=due)
+        if private:
+            p.rules.insert(1,dict(p.rules[0],id='snapshot',effectiveAt=z,maxMarkAgeMs=M))
+            if mode!='public':
+                b['eligibleAt'] = z+M
+            p.ds.pop()
+    else:
+        p.ds.pop(0)
+    if mode=='roster':
+        p.bundle['amendments'] = [dict(seriesId=b['seriesId'],kind='roster',ruleId=None,
+                                       discoveredAt=z,affectedAt=T,refs=[])]
+    if mode=='unreached':
+        p.items[0]['context']['coverage'][0]['start'] = x
+    if mode in ('stopped','frozen'):
+        b['restrictions'] = [dict(start=b['eligibleAt']+1 if private else z+1,end=end,knownAt=T,reason='test',sourceRefs=['fixture'])]
+    clock = dict(before=z-1,tie=z,after=z+1,restore=z-1,holdOK=end,hold=z,roster=z,
+                 settled=z,blocked=z,cutoff=end,retired=T+6*S+1,snapshot=T+6*S,entry=z+S,
+                 damagedMask=z,coveredMask=z,n1=y,repair=z-1).get(mode,z+2*M if private else z+S+1)
+    def hours(opened):
+        return [phase(T,x,not (opened and mode=='joint')),phase(x,y,opened),phase(y,z,False),phase(z,end)]
+    changes = [(T,True,hours(mode=='n1')),(clock,True,hours(mode!='n1'))]
+    if mode in ('restore','repair','retired','damagedMask','coveredMask'):
+        changes.append((clock+1,True,hours(False)))
+    p.items[1] = revisions(p.items[1],changes)
+    ctx = p.items[1]['context']
+    if mode in ('masked','damagedMask','coveredMask'):
+        dates = ctx['calendar']['dates']
+        rev = deepcopy(dates[0]['revisions'][0])
+        rev.update(knownAt=clock,components=[phase(x,y,False)])
+        rev['dateScope'].update(start=x,end=y)
+        extra = [rev]
+        if mode!='masked':
+            extra.append(dict(rev,revisionId='r1',supersedes='r0',knownAt=clock+1,
+                              components=[phase(end,end+S)],dateScope=dict(start=end,end=end+S,sourceRefs=['local'])))
+        dates.append(dict(tradingDate='2020-01-02',revisions=extra))
+    if mode in ('closure','withoutPrint','n1','repair'):
+        from decimal import Decimal
+        from data_provider.moex_collect import convert
+        ctx['assurance']['kind'] = 'providerRelativeReconstructed'
+        ticks = [(T,5),(z,5),(z+S,5),(end-M,7)]
+        if mode!='withoutPrint':
+            ticks.insert(1,(x+M,13))
+        item = p.items[1]
+        item['rows'],ctx['coverage'],*_ = convert([(t,*(Decimal(112),)*4,v) for t,v in ticks],
+                                                   ctx['calendar'],item['card'],T,end,(T,end),end+86400000)
+    else:
+        ctx['coverage'] = [dict(start=T,end=x,state='covered',reason='ok'),
+                           dict(start=x,end=y,state='covered' if mode=='coveredMask' else 'unknown',reason='basis'),
+                           dict(start=y,end=end,state='covered',reason='ok')]
+    return p,clock
+
+
+@pytest.mark.parametrize('mode',[
+    'before','tie','after','restore','entry','pending','joint','retired','snapshot','settled','blocked',
+    'hold','holdOK','holdLater','payTie','public','stopped','unreached','frozen','roster','cutoff',
+    'masked','damagedMask','coveredMask','closure','withoutPrint','repair','n1'])
+def test_n2_discovery(tmp_path,mode):
+    from data_provider.errors import DataError
+    p,clock = _notice_case(mode)
+    if mode=='n1':
+        with pytest.raises(DataError) as exc:
+            p.prepare(tmp_path)
+        assert exc.value.error_code=='moex_causal_price_support'
+        return
+    r = p.run(tmp_path)
+    z,end = T+3*S,T+8*S
+    sid = p.slots[1]['seriesId']
+    gaps = [u for u in r['unavailable'] if u['reason']=='missingWarmup']
+    if mode in ('restore','cutoff','holdOK','roster','unreached','coveredMask','repair'):
+        assert not gaps
+        if mode in ('roster','unreached'):
+            assert r['unavailable'][0]['reason']==('contraryNotice' if mode=='roster' else 'unsupported')
+        elif mode=='holdOK':
+            assert not r['performance'] and r['finalEquity']==12350
+        else:
+            assert r['completed']
+        return
+    w, = gaps
+    begin = max(z,p.slots[1]['eligibleAt'])
+    assert (w['start'],w['end'],w['knownAt'],w['seriesId'])==(T+S,T+2*S,clock,sid)
+    assert (w['detectedAt'],w['detectedPhase'],w['affectedPhase'])==(
+        max(begin,clock),'activation' if clock<=begin else 'support','activation')
+    assert r['finalEquity'] is None and r['performance'] is None
+    if mode in ('hold','holdLater','payTie','public','stopped','settled','blocked','retired'):
+        claim, = r['claims']
+        due = dict(payTie=clock,settled=z,retired=T+6*S).get(mode,end)
+        assert claim['recognizedAt']==due and claim['gross']==400 and r['trades'][0]['fees']==50
+        if mode not in ('settled','blocked','retired'):
+            assert r['supportedThrough']==z+1 and r['unavailable'][0]['reason']=='staleMark'
+            assert len(r['activations'])==(2 if mode=='public' else 1)
+    if mode=='joint':
+        assert any(u['reason']=='releasedTargetContradiction' and u['detectedAt']==clock for u in r['unavailable'])
+    if mode=='pending':
+        assert r['cancellations'][0]['time']==clock
+    if mode in ('snapshot','joint','closure','frozen'):
+        assert not r['claims']
+    if mode in ('entry','tie','before','after','damagedMask'):
+        assert not r['fills']
+
+
+def test_n2_resealed_short_and_worker_parity(tmp_path,monkeypatch):
+    from moex_execution import execute_chain,validate_chain
+    from moex_execution.contracts import bounded_json,digest
+    from tools.pattern_lab.configuration_study.codec import encode,decode
+    from tools.pattern_lab.moex_accounts import ChainAccountJob,run_jobs
+    good,bad = [_seed_case(k).prepare(tmp_path/k) for k in ('short','shortGap')]
+    assert good.document()['slices'][1]['readiness']==bad.document()['slices'][1]['readiness']
+    jobs = [ChainAccountJob(good),ChainAccountJob(bad)]
+    direct = run_jobs(jobs,workers=1)
+    assert bounded_json(direct)==bounded_json(run_jobs(iter(jobs),workers=2))
+    intact,damaged = execute_chain(good),execute_chain(bad)
+    assert intact['completed'] and intact['finalEquity']==200000
+    monkeypatch.setattr('moex_execution.chain_execution._Account.run',lambda *_:pytest.fail('redispatched'))
+    assert validate_chain(bad,decode(*encode(damaged)))
+    forged = dict(intact,inputId=damaged['inputId'],bundleId=damaged['bundleId'])
+    forged['resultId'] = digest({k:v for k,v in forged.items() if k!='resultId'})
+    with pytest.raises(AccountError,match='chain replay mismatch'):
+        validate_chain(bad,decode(*encode(forged)))
+    assert not damaged['completed']
+
+
+@pytest.mark.parametrize('mode',['outside','wrongState','assurance','unowned','differentView','physical','pairs','opening','closedOverlap'])
+def test_n2_marker_integrity(tmp_path,mode):
+    from moex_execution import PreparedChain
+    from moex_execution.contracts import digest,economic,bounded_json
+    if mode=='pairs':
+        ok,bad = [_notice_case(k)[0].prepare(tmp_path/k).document() for k in ('coveredMask','damagedMask')]
+        assert ok['inputId']!=bad['inputId']
+        return
+    p = _seed_case('convertAt' if mode in ('assurance','physical') else 'full')
+    if mode=='opening':
+        p = _seed_case('convertOpen')
+    if mode=='closedOverlap':
+        p = _seed_case('bothClosed')
+    if mode=='differentView':
+        p,_ = _notice_case('masked')
+        ctx = p.items[1]['context']
+        ctx['calendar']['dates'].pop()
+        from ._moex_helpers import phase
+        extra = deepcopy(ctx['calendar']['dates'][0]['revisions'][0])
+        extra.update(knownAt=T+5*S,components=[phase(T+S,T+2*S)])
+        extra['dateScope'].update(start=T+S,end=T+2*S)
+        ctx['calendar']['dates'].append(dict(tradingDate='2020-01-02',revisions=[extra]))
+    doc = p.prepare(tmp_path).document()
+    m = doc['slices'][1]
+    parts = m['frames'][-1]['segments']
+    if mode in ('assurance','physical'):
+        marked = next(s for s in parts if s['reason']=='n2PhysicalClosure')
+        if mode=='assurance':
+            m['assurance']['kind'] = 'syntheticDeclared'
+        else:
+            marked['reason'] = 'n2MaskedGap'
+    elif mode=='differentView':
+        next(s for s in parts if s['state']=='ambiguous')['reason'] = 'calendarOwnership'
+    elif mode=='opening':
+        parts[0]['reason'] = 'n2PhysicalClosure'
+    elif mode=='closedOverlap':
+        next(s for s in parts if s['state']=='ambiguous')['reason'] = 'n2MaskedGap'
+    elif mode=='unowned':
+        parts[0]['reason'] = 'n2MaskedGap'
+    elif mode=='outside':
+        m['assurance'].update(kind='providerRelativeReconstructed',calendarMode='evidencedAnnouncements')
+        parts[-1]['reason'] = 'n2PhysicalClosure'
+    else:
+        parts[1]['reason'] = 'n2MaskedGap'
+    doc['inputId'] = digest(economic(doc))
+    with pytest.raises(AccountError,match='warmup|static coverage'):
+        PreparedChain(bounded_json(doc))
+
+
+def test_n2_physical_pair(tmp_path):
+    """Align the first retained view and isolate the converter's excluded print."""
+    from ._moex_helpers import phase, revisions
+    from data_provider.moex_collect import convert
+    from decimal import Decimal
+    from moex_execution import execute_chain
+    x,y,z,end = T+S,T+2*S,T+3*S,T+8*S
+    docs = []
+    for excluded in (False,True):
+        p,_ = _notice_case('closure')
+        p.request['start'] = z
+        p.slots.pop(0)
+        p.rules.pop(0)
+        p.x.clear()
+        def hours(opened,label):
+            return [phase(T,x),phase(x,y,opened,label),phase(y,z,False),phase(z,end)]
+        item = revisions(p.items[1],[(T,True,hours(not excluded,'initial')),(z,True,hours(True,'extended'))])
+        p.items[:] = [item]
+        ctx = item['context']
+        ticks = [(T,5),(z,5),(z+S,5),(end-M,7)]
+        if excluded:
+            ticks.insert(1,(x+M,13))
+        item['rows'],ctx['coverage'],counts,*_ = convert([(t,*(Decimal(112),)*4,v) for t,v in ticks],
+            ctx['calendar'],item['card'],T,end,(T,end),end+86400000)
+        assert counts['excludedVolume']==13*excluded
+        prepared = p.prepare(tmp_path/str(excluded))
+        docs.append(prepared.document())
+        r = execute_chain(prepared)
+        if excluded:
+            w, = r['unavailable']
+            assert (w['reason'],w['start'],w['end'],w['knownAt'])==('missingWarmup',x,y,z)
+            assert not r['fills'] and r['finalEquity'] is None
+        else:
+            assert r['completed'] and r['finalEquity']==11950
+    good,bad = docs
+    assert good['inputId']!=bad['inputId']
+    from moex_execution.schedule import normalized
+    a,b = [doc['slices'][0]['frames'][0] for doc in docs]
+    assert a['knownAt']==b['knownAt']==z and a['schedule']==b['schedule']
+    assert normalized(b['segments'])==a['segments']

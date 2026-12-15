@@ -4,7 +4,7 @@ from collections import defaultdict
 
 from . import contracts as c
 from .chain_finance import schedule
-from .chain_contracts import prefix, required_piece
+from .chain_contracts import MARKERS, prefix, required_piece
 from .schedule import encounters, scheduled_eligible, scheduled_runs, normalized
 from .execution import parts_at, frame_at
 
@@ -98,6 +98,21 @@ class Window:
         self.index = {t['id']:i for i,t in enumerate(self.targets)}
         self.seed = min((f['seedAt'] for f in data['readiness']),default=None)
         _,_,self.ready,self.first = prefix(self.targets,data['readiness'],decisions,active,doc['start'],self.stop)
+
+    def history_gap(self,frame):
+        """First contiguous unsupported piece in the declared seed window."""
+        gap = None
+        for p in frame['segments']:
+            if p['start'] >= self.begin:
+                break
+            if p['end'] <= self.seed:
+                continue
+            if p['reason'] in MARKERS or p['eligible'] and p['state']!='covered':
+                a,b = max(self.seed,p['start']),min(self.begin,p['end'])
+                gap = (gap[0] if gap else a,b)
+            elif gap:
+                break
+        return gap
 
     def rule(self,t):
         i = bisect_right(self.rule_times,t)
@@ -226,7 +241,8 @@ class Timeline:
                 self.revisions[t].append((w,f))
                 until = frames[i+1]['knownAt'] if i+1 < len(frames) else end
                 times.add(t)
-                times.update(encounters(f,t,until))
+                # Warmup evidence splits must not add clocks to a predecessor.
+                times.update(encounters(dict(segments=normalized(f['segments'])),t,until))
         # A change in one contract can create an earlier duty on another.
         # Keep the as-of breaks, never a cross-product of copied price frames.
         self.changes = sorted({start,*self.revisions})

@@ -7,6 +7,7 @@ from fractions import Fraction
 from . import contracts as c
 from .chain_contracts import PHASES, RESULT
 from .schedule import append_coverage
+from .execution import frame_at
 
 
 def sample(t, phase, sid, rule, balance, q=0, mark=None, source=None, residual=0,
@@ -37,6 +38,7 @@ class Records:
         self.latest = {}
         self.used = {}
         self.origins = {}
+        self.histories = set()
         self.witnesses = set()
         self.freeze = None
         self.proof = []
@@ -133,6 +135,21 @@ class Records:
             self.loss(t,phase,sid,'releasedTargetContradiction',x['start'],x['end'],
                       notice['knownAt'],d,x['id'],affected='decision')
 
+    def require_history(self,w,t,frame=None):
+        """Only reached histories remain dependencies, including private holds."""
+        if frame is None:
+            if w.seed is None or w.seed >= t or t >= w.stop:
+                return True
+            frame = frame_at(w.data,t)
+            self.histories.add(w.sid)
+        gap = w.history_gap(frame)
+        if gap:
+            self.histories.remove(w.sid)
+            self.loss(t,'activation' if t==w.begin else 'support',w.sid,'missingWarmup',
+                      *gap,frame['knownAt'],affected='activation')
+            return False
+        return True
+
     def discoveries(self,t):
         tl = self.timeline
         for key in tl.challenges[t]:
@@ -142,6 +159,8 @@ class Records:
             if (sid,x['id']) in self.origins:
                 self.origin(sid,x,t,'support',self.origins[sid,x['id']])
         for w,f in tl.revisions[t]:
+            if w.sid in self.histories:
+                self.require_history(w,t,f)
             for fact in chain(self.arrays['coverage'],self.proof):
                 if fact['seriesId'] == w.sid and w.changed(fact,f):
                     self.loss(t,'support',w.sid,'laterCalendarContradiction',fact['start'],fact['end'],

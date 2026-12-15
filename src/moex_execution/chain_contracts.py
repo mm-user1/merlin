@@ -243,6 +243,84 @@ def _intersect(parts,starts,a,b):
     return parts[i:bisect_left(starts,b)] if parts and a < parts[-1]['end'] else []
 
 
+PHYSICAL_CLOSURE = 'n2PhysicalClosure'
+MASKED_GAP = 'n2MaskedGap'
+MARKERS = (PHYSICAL_CLOSURE,MASKED_GAP)
+
+
+def history_start(m,begin,stop):
+    if m['support'] != 'present' or begin >= stop:
+        return begin
+    return min(begin,min((f['seedAt'] for f in m['readiness']),default=begin))
+
+
+def collector_calendar(m):
+    a = m['assurance']
+    return a['kind']=='providerRelativeReconstructed' and a['calendarMode']=='evidencedAnnouncements'
+
+
+def history_pieces(p,required,seed,begin):
+    """Eligible warmup time, including overlap with at least one eligible owner."""
+    a,b = max(seed,p['start']),min(begin,p['end'])
+    if a < b:
+        if p['eligible']:
+            yield a,b
+        elif p['state']=='ambiguous':
+            yield from _requirements(required,a,b)
+
+
+def _history_prices(frame,required,seed,begin,collector):
+    """Check reserved reasons against independently established ownership."""
+    for p in frame['segments']:
+        reason = p['reason']
+        if reason in MARKERS:
+            c.require(p['state']=='ambiguous' if reason==MASKED_GAP else
+                      collector and p['state'] in ('covered','ambiguous'),'warmup marker state')
+        length = 0
+        for a,b in history_pieces(p,required,seed,begin):
+            length += b-a
+            if reason==PHYSICAL_CLOSURE:
+                yield a,b,'closure'
+            elif reason==MASKED_GAP or p['state'] not in ('covered','ambiguous'):
+                yield a,b,'missing'
+            else:
+                yield a,b,'covered'
+        c.require(reason not in MARKERS or length==p['end']-p['start'],'warmup marker scope')
+
+
+def _check_openings(frame,until):
+    # A collector closure in a whole opening already visible at that opening
+    # would have failed the provider preflight, even if later withdrawn.
+    parts = frame['segments']
+    if not any(p['reason']==PHYSICAL_CLOSURE and p['eligible'] for p in parts):
+        return
+    runs = normalized(parts)
+    i = 0
+    for p in parts:
+        if p['reason']!=PHYSICAL_CLOSURE or not p['eligible']:
+            continue
+        while runs[i]['end'] <= p['start']:
+            i += 1
+        left = max(runs[i]['start'],frame['knownAt'])
+        first = max((left+c.STEP-1)//c.STEP,p['start']//c.STEP)*c.STEP
+        c.require(first >= min(until,p['end']) or first+c.STEP > runs[i]['end'],
+                  'warmup closure on eligible opening')
+
+
+def _check_history(intervals,spans):
+    # All views exposing a physical interval describe the same supply.
+    # A release requires covered constituents even before the first view.
+    end,prior,i = 0,None,0
+    for a,b,kind in sorted(intervals):
+        if a < end:
+            c.require(kind==prior,'inconsistent warmup coverage')
+        if kind=='missing':
+            while i < len(spans) and spans[i][1] <= a:
+                i += 1
+            c.require(i==len(spans) or spans[i][0]>=b,'target on missing warmup coverage')
+        prior,end = kind,max(end,b)
+
+
 def _static_prices(m,trade_end,positives):
     """Union of actual price evidence. Schedule-only tails convey no prices."""
     if m['readEnd'] is None:
@@ -376,7 +454,7 @@ def _targets(m,starts,views,begin,stop,limit):
         loss = target['contradiction']
         if loss:
             c.require(m['assurance']['calendarMode']!='reconstructedZeroLatency','target contradiction on reconstruction')
-        if derived:
+        if not daily:
             key = day,target['spans'][0]['blockStart']
             run = events[key]
             # Exclusive expiry in ms. A constituent loss still requires the
@@ -396,7 +474,7 @@ def _targets(m,starts,views,begin,stop,limit):
         if loss['knownAt'] < clocks[0]:
             # Without a view, only a required definition reaching at least
             # this far proves the aligned prefix still fits the run.
-            if derived and loss['reason']=='definitionChanged':
+            if not daily and loss['reason']=='definitionChanged':
                 run.append((loss['knownAt'],1,target['end'],None))
             continue
         complete = target['end'] <= limit
@@ -412,13 +490,13 @@ def _targets(m,starts,views,begin,stop,limit):
             defined = _daily_definition(target,days.get(day,()),anchors,limit)
         else:
             defined = _intraday_definition(target,days,anchors,parts[0]['start'] if parts else None,limit)
-        if derived:
-            status = established.get(key)
+        if not daily:
+            status = established.get(key) if derived else None
             if status is False:
                 defined = False
-            elif complete and defined is not False and not support_loss:
+            elif complete and not support_loss and (defined is None or derived and defined):
                 # Visible geometry supplies the length. Any required candle
-                # on this run proves the shared start and establishment.
+                # on this run proves its start (and derived establishment).
                 c.require(status is None,'target contradiction on established run')
                 run.append((loss['knownAt'],1,0,None))
         if defined is False:
@@ -499,14 +577,20 @@ def _count_views(m,limit,starts,views,queries,counts):
     c.require(not any(counts.values()),'target contradiction missing or delayed')
 
 
-def _retained(m,begin,stop,trade_end):
+def _retained(m,begin,stop,trade_end,target_spans):
     rows = m['rows']
     positives,ambiguous = [],[]
     c.require(all(r['blockStart'] < r['end'] for r in rows),'row block after bucket')
     by_frame,views = [],[]
-    for frame in m['frames']:
+    seed = history_start(m,begin,stop)
+    history = []
+    collector = collector_calendar(m)
+    for i,frame in enumerate(m['frames']):
         days,required,anchors,established = _schedule(frame)
         views.append((days,anchors,established))
+        history.extend(_history_prices(frame,required,seed,begin,collector))
+        if collector and seed < begin:
+            _check_openings(frame,m['frames'][i+1]['knownAt'] if i+1<len(m['frames']) else begin)
         parts = frame['segments']
         starts = [p['start'] for p in parts]
         by_frame.append(starts)
@@ -529,6 +613,7 @@ def _retained(m,begin,stop,trade_end):
                 allowed = ('calendar_reference_unavailable',) if not matches else (
                     'usable' if len(matches)==len(spans) else 'eligibilityBoundary',)
             c.require(d['status'] in allowed,'row disposition inconsistent with ownership')
+    _check_history(history,target_spans)
     prices = _static_prices(m,trade_end,positives)
     for pieces,status in ambiguous:
         c.require(status in _ambiguous_status(pieces,prices),'row disposition inconsistent with coverage')
@@ -730,7 +815,7 @@ def admit(doc):
                   and right and t['end'] <= right for t in ts), 'target scope/order')
         spans = sorted((p['start'],p['end']) for t in ts for p in t['spans'])
         c.require(all(u[1] <= v[0] for u,v in zip(spans,spans[1:])),'target membership overlap')
-        _retained(m,a,b,s['lastTradeEnd'])
+        _retained(m,a,b,s['lastTradeEnd'],spans)
         issue = first_gap(m,a,b)
         c.require(bool(issue) == bool(loss), 'calendar witness presence')
         if issue:

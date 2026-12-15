@@ -227,6 +227,8 @@ def _fold(doc,result):
         if w.begin <= t and w.data['support'] != 'present':
             log.loss(t,'activation',sid,w.data['support'])
             continue
+        if t == w.begin and not log.require_history(w,t):
+            continue
         if not log.lost and w.begin <= t and sid not in opened:
             opened[sid] = log.add('activations',dict(seriesId=sid,activatedAt=w.begin,
                                       retiredAt=None,firstOpenAt=None,firstReadyAt=None))

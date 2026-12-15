@@ -213,6 +213,8 @@ class _Account:
         if t == w.begin and w.data['support'] != 'present':
             self.log.loss(t,'activation',sid,w.data['support'])
             return
+        if t == w.begin and not self.log.require_history(w,t):
+            return
         if t == w.begin and not self.log.lost:
             self.activation = self.log.add('activations',dict(seriesId=sid,activatedAt=t,retiredAt=None,
                                                               firstOpenAt=None,firstReadyAt=None))

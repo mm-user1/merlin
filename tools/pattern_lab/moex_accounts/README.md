@@ -136,6 +136,46 @@ establishes actual client receipt. The grids, eligibility, constructed
 trades, successors, charges and margins do not certify historical execution.
 March 2023 observations are arithmetic controls only. BR and FX are excluded.
 
+### Required history in a chain
+
+A present member with an in-period trading window needs source support
+from its earliest declared feature seed up to, but excluding, its actual
+activation (the later of stage start and roster activation). This includes
+initial and incoming contracts, even with no order or too few releases.
+Each contract uses its own prices. Earlier padding, waits before use, no
+features and seeds at or after activation impose no extra history check.
+
+On every piece with at least one declared eligible owner, omitted or
+unknown source coverage, a partial tail or unresolved mixed coverage
+breaks continuity. This includes a single millisecond and even eligible
+time dropped from a higher-timeframe candle. This conservative rule can
+withhold an account whose actual indicator would be unchanged. Known
+breaks preserve state and add no observations. Covered sparse or empty
+time and ownership overlap alone cause no warmup loss. A missing calendar
+declaration cannot prove eligibility or closure. Neither calendar
+completeness nor an external feature specification is certified here.
+
+The provider's preparation refusal above takes precedence. After it passes,
+the same collector assurance and announcement mode can still expose a
+physical closure in required history when a formerly closed interval
+becomes eligible. The chain reserves segment reasons `n2PhysicalClosure`
+and `n2MaskedGap` for that physical pair and for unresolved supply hidden
+by overlapping dates. Source labels cannot set these markers. They are
+bound in the economic input and checked against retained schedule and
+coverage facts. Keep the trusted input binding and reprepare from source
+when changing implementations.
+
+Use the latest grouped view through activation, then each changed view
+before stage end, even after retirement or a freeze. Only a member reached
+by execution or a live private settlement proof acquires this dependency.
+A gap records `missingWarmup` at activation or later discovery (support),
+with affected phase activation, the first contiguous clipped gap and the
+view clock, including zero for reconstruction. The projected observation
+count stays intact. A genuine short series can still progress from
+`notReady` to ready. Later repairs cannot erase a loss. The first freeze
+stands and earned claims still settle, but final money is withheld.
+No guessed trade or automatic reseeding occurs.
+
 ### Execution and evidence
 
 At emission, freeze the largest whole quantity meeting both the risk budget
@@ -236,8 +276,14 @@ aligned candle. A shorter candle alone cannot rule out truncation.
 Where the whole interval remains visibly eligible on its publishing
 date, even a shorter required candle proves the common start and
 establishment hidden by overlap. A clipped tail may still differ.
-Reconstruction has no later withdrawals. Five-minute candles have no
-establishment requirement.
+Reconstruction has no later withdrawals. Five-minute signal targets
+share the same prefix and hidden-start checks. Their edges use the UTC
+grid even when the true block start is off-grid or unestablished. Only
+peers on the same contract, date and true run count, from actual release
+through a constituent loss or strictly before a definition loss. A
+clipped peer can still pin the start of a complete target. It cannot
+prove the missing length of its own tail. Genuine joint losses and
+inconclusive histories remain admissible.
 
 A visible blockStart on a unique piece can prove the true start of that
 same daily run even if its first piece is ambiguous. A gap between any
