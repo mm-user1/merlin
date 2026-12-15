@@ -868,3 +868,154 @@ def test_n2_physical_pair(tmp_path):
     a,b = [doc['slices'][0]['frames'][0] for doc in docs]
     assert a['knownAt']==b['knownAt']==z and a['schedule']==b['schedule']
     assert normalized(b['segments'])==a['segments']
+
+
+def _opening_case(delta=0,state='unknown',closure=False):
+    from ._moex_helpers import phase, revisions
+    p = Case()
+    x,y,a,end = T+S,T+2*S,T+3*S,T+8*S
+    seed = x+delta
+    p.request.update(start=a,end=end)
+    p.slots[0].update(lastTradeEnd=end+S,snapshotAt=end+S,
+                      readiness=[dict(feature='path',seedAt=seed,lookback=1)])
+    p.x.clear()
+    p.policy.update(capital=12000,reserve=500)
+    for charge in ('entry','synthetic'):
+        p.rules[0][charge]['fixed'] = 25
+    p.ds[0].update(targetId=f'{a}:{a+S}',originalRelease=a+S,emittedAt=a+S,
+                   bandLow=112,bandHigh=112,stop=84,target=140)
+    p.rows[:] = p.rows[3:5]
+    p.bar(0,112,112,112,112)
+    p.bar(1,112,116,112,116)
+    ctx = p.items[0]['context']
+    ctx['calendar']['dates'][0]['revisions'][0]['dateScope']['end'] = end
+    ctx['assurance'].update(kind='providerRelativeReconstructed',requestEnd=end)
+    covered = dict(start=T,end=x,state='covered',reason='basis')
+    ctx['coverage'] = [covered]
+    if delta:
+        ctx['coverage'].append(dict(covered,start=x,end=seed,state=state))
+    ctx['coverage'].extend([dict(covered,start=seed,end=y,reason='calendarClosed' if closure else 'basis'),
+                            dict(covered,start=y,end=end)])
+    p.items[0] = revisions(p.items[0],[(T,True,[phase(T,end)])])
+    return p
+
+
+def _restore_opening(p,path):
+    from moex_execution import PreparedChain,execute_chain,validate_chain
+    from tools.pattern_lab.configuration_study.codec import encode,decode
+    prepared = p.prepare(path)
+    restored = PreparedChain(prepared.raw)
+    r = execute_chain(prepared)
+    assert execute_chain(restored)==r and validate_chain(restored,decode(*encode(r)))
+    return restored.document(),r
+
+
+def _reject_opening_edit(doc,message):
+    from moex_execution import PreparedChain
+    from moex_execution.contracts import bounded_json,digest,economic
+    new_id = digest(economic(doc))
+    assert new_id!=doc['inputId']
+    with pytest.raises(AccountError):
+        PreparedChain(bounded_json(doc))
+    doc['inputId'] = new_id
+    with pytest.raises(AccountError,match=message):
+        PreparedChain(bounded_json(doc))
+
+
+@pytest.mark.parametrize('delta,state',[(0,'covered'),(1,'unknown'),(13,'mixedUnresolved'),(S-1,'partialTail')])
+def test_opening_price_split(tmp_path,delta,state):
+    from data_provider.errors import DataError
+    doc,r = _restore_opening(_opening_case(delta,state),tmp_path)
+    assert r['completed'] and r['finalEquity']==12350
+    assert [(f['price'],abs(f['quantity'])) for f in r['fills']]==[(112,1),(116,1)]
+    assert (r['trades'][0]['gross'],r['trades'][0]['fees'])==(400,50)
+    with pytest.raises(DataError) as error:
+        _opening_case(delta,state,True).prepare(tmp_path/'physical')
+    assert error.value.error_code=='moex_causal_price_support'
+    # The prefix lies outside the seed but still belongs to the same calendar run.
+    parts = doc['slices'][0]['frames'][0]['segments']
+    tail = parts.pop()
+    seed = T+S+delta
+    if tail['start']<seed:
+        parts.append(dict(tail,end=seed))
+    parts.extend([dict(tail,start=seed,end=T+2*S,reason='n2PhysicalClosure'),dict(tail,start=T+2*S)])
+    _reject_opening_edit(doc,'warmup closure on eligible opening')
+
+
+@pytest.mark.parametrize('kind',['closed','ambiguous'])
+def test_opening_interrupted(tmp_path,kind):
+    from ._moex_helpers import phase
+    p = _opening_case(1,closure=True)
+    p.ds.clear()
+    p.items[0]['rows'] = []
+    dates = p.items[0]['context']['calendar']['dates']
+    x,seed = T+S,T+S+1
+    rev = dates[0]['revisions'][0]
+    if kind=='closed':
+        rev['components'] = [phase(T,x),phase(x,seed,False),phase(seed,p.request['end'])]
+    else:
+        other = deepcopy(rev)
+        other['dateScope'].update(start=x,end=seed)
+        other['components'] = [phase(x,seed)]
+        dates.append(dict(tradingDate='2020-01-02',revisions=[other]))
+    doc,r = _restore_opening(p,tmp_path)
+    parts = doc['slices'][0]['frames'][0]['segments']
+    assert parts[1]['state']==kind and parts[2]['reason']=='n2PhysicalClosure'
+    w, = r['unavailable']
+    assert (w['reason'],w['start'],w['end'])==('missingWarmup',seed,T+2*S)
+
+
+@pytest.mark.parametrize('extra',[0,1])
+def test_ownership_late_marker(tmp_path,extra):
+    from ._moex_helpers import phase, revisions
+    p = _opening_case(closure=True)
+    p.ds.clear()
+    y = T+2*S
+    p.items[0]['rows'] = []
+    p.items[0] = revisions(p.items[0],[(y+1,False,[phase(T,y+extra)])])
+    doc,r = _restore_opening(p,tmp_path)
+    w, = r['unavailable']
+    assert r['finalEquity'] is None and not r['fills']
+    assert (w['reason'],w['start'],w['end'],w['knownAt'])==('missingWarmup',T+S,y,y+1)
+    assert (w['detectedPhase'],w['detectedAt'])==('activation',T+3*S)
+    frame, = doc['slices'][0]['frames']
+    assert frame['segments'][1]['reason']=='n2PhysicalClosure'
+    assert frame['segments'][-1]['end']==y+extra
+    frame['schedule'][0]['end'] = T+S
+    _reject_opening_edit(doc,'schedule and segment ownership')
+
+
+@pytest.mark.parametrize('mode',['only','partial','last'])
+def test_ownership_unmarked(tmp_path,mode):
+    doc,r = _restore_opening(_opening_case(int(mode=='last')),tmp_path)
+    assert r['completed'] and len(r['fills'])==2 and r['finalEquity']==12350
+    frame, = doc['slices'][0]['frames']
+    parts = frame['segments']
+    assert len(parts)==(3 if mode=='last' else 1)
+    assert frame['schedule'][0]['end']==parts[-1]['end']
+    if mode=='only':
+        frame['schedule'].clear()
+    else:
+        frame['schedule'][0]['end'] = parts[-1]['start'] if mode=='last' else parts[0]['end']-1
+    _reject_opening_edit(doc,'schedule and segment ownership')
+
+
+def test_ownership_unknown_suffix(tmp_path):
+    from ._moex_helpers import phase
+    p = _opening_case()
+    p.ds.clear()
+    p.items[0]['rows'] = []
+    edge,end = T+4*S,p.request['end']
+    # Clip the next declared component at the last trading boundary.
+    p.slots[0]['lastTradeEnd'] = end
+    rev = p.items[0]['context']['calendar']['dates'][0]['revisions'][0]
+    rev['dateScope']['end'] = end+S
+    rev.update(complete=False,components=[phase(T,edge),phase(end,end+S)])
+    doc,r = _restore_opening(p,tmp_path)
+    frame, = doc['slices'][0]['frames']
+    last = frame['segments'][-1]
+    assert frame['schedule'][-1]['end']==edge
+    assert (last['start'],last['end'],last['state'])==(edge,end,'unknown')
+    assert not last['eligible'] and last['blockStart'] is last['tradingDate'] is None
+    w, = r['unavailable']
+    assert (w['reason'],w['detectedPhase'],w['detectedAt'])==('unsupported','incoming',edge)

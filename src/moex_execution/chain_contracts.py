@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import contracts as c
 from .execution import bucket_kind, frame_at, parts_at
-from .schedule import encounters, normalized
+from .schedule import encounters, normalized, scheduled_runs
 from .chain_finance import financial, fraction, schedule
 
 INPUT = 'moex.chain-input.v1'
@@ -199,6 +199,7 @@ def _schedule(frame):
         c.require(p['start'] == cursor,'schedule gap')
         cursor = p['end']
         events.setdefault(p['start'],[])
+    events.setdefault(hi,[])
     owners = {}
     i = 0
     eligible_count = 0
@@ -294,7 +295,8 @@ def _check_openings(frame,until):
     parts = frame['segments']
     if not any(p['reason']==PHYSICAL_CLOSURE and p['eligible'] for p in parts):
         return
-    runs = normalized(parts)
+    # A change in price support cannot interrupt an eligible calendar run.
+    runs = scheduled_runs(parts)
     i = 0
     for p in parts:
         if p['reason']!=PHYSICAL_CLOSURE or not p['eligible']:
