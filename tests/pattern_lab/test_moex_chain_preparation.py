@@ -1638,13 +1638,20 @@ def test_b5_gl_scenario_authority(tmp_path):
     p.request['evidence'] = {sha256(b'inert').hexdigest():b'inert'}
     for part,change in [(p.slots[0],dict(authority='reconstructed')), (p.slots[0],dict(refs=['MMU6/card'])),
                         (p.x[0],dict(priceAuthority='sourceBacked')), (p.x[0],dict(completionAuthority='reconstructed')),
-                        (p.x[0],dict(priceRefs=['MMU6/notice'])),
-                        (p.bundle,dict(selections=[dict(id='MMU6/card',seriesId=p.slots[0]['seriesId'])]))]:
+                        (p.x[0],dict(priceRefs=['MMU6/notice']))]:
         original = {k:part[k] for k in change}
         part.update(change)
         with pytest.raises(AccountError):
             p.prepare(tmp_path)
         part.update(original)
+    prepared = p.prepare(tmp_path)
+    borrowed = dict(id='MMU6/card',seriesId=p.slots[0]['seriesId'],digest=sha256(b'inert').hexdigest(),
+                    recordKey='MMU6',field='identity',edition='sep2026-v1')
+    p.bundle['selections'] = [borrowed]
+    with pytest.raises(AccountError,match='invalid or duplicate selection'):
+        p.prepare(tmp_path)
+    _refuse_change(prepared,dict(prepared.document(),selections=[borrowed]),'invalid or duplicate selection')
+    p.bundle['selections'].clear()
     p.notice('price',T+2*S,T+2*S)
     assert p.run(tmp_path)['unavailable'][0]['reason'] == 'contraryNotice'
 
@@ -1730,3 +1737,30 @@ def test_b5_gl_successor_warmup_and_independent_replay(tmp_path,monkeypatch):
     incoming['context']['coverage'][0]['start'] += S
     lost = p.run(tmp_path/'gap')
     assert lost['unavailable'][0]['reason'] == 'missingWarmup' and lost['finalEquity'] is None
+
+
+@pytest.mark.parametrize('mode',['valid','duplicate','mixed','malformed','synthetic','financial'])
+def test_c7_collection_binding(tmp_path,mode):
+    from data_provider import moex_update
+    from data_provider.errors import DataError
+    from tools.pattern_lab.moex_accounts.chain_example import prepare_chain, publish_pack
+    p = Case()
+    item = p.items[0]
+    tag = 'moex.collection.v3:1:'+'b'*64
+    tags = dict(duplicate=[tag,tag],mixed=[tag,'moex.collection.broken'],malformed=[tag+'x'])
+    assurance = item['context']['assurance']
+    if mode!='synthetic':
+        assurance['kind'] = 'providerRelativeReconstructed'
+    assurance['sourceRefs'] = ['s','r','s']
+    if mode=='financial':
+        item['card']['financial'].update(availability='referenceOnly',references=['f','f'])
+    root = tmp_path/'unmanaged'
+    publish_pack(root,[item],provenance=tags.get(mode,['plain',tag]))
+    if mode=='valid':
+        doc = prepare_chain(root,**p.request).document()
+        assert doc['provenance']['readers'][0]['coverageSourceRefs']==['r','s']
+    else:
+        with pytest.raises(AccountError,match='duplicate reader reference'):
+            prepare_chain(root,**p.request)
+    with pytest.raises(DataError):
+        moex_update.verify(root)

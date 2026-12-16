@@ -1,6 +1,7 @@
 from copy import deepcopy
 import pytest
 from ._moex_chain import Case, T, S, M, break_case
+from ._moex_helpers import phase, revisions
 from moex_execution import AccountError
 from moex_execution.chain_finance import costs, fee, size, endpoint, CAP
 
@@ -1019,3 +1020,627 @@ def test_ownership_unknown_suffix(tmp_path):
     assert not last['eligible'] and last['blockStart'] is last['tradingDate'] is None
     w, = r['unavailable']
     assert (w['reason'],w['detectedPhase'],w['detectedAt'])==('unsupported','incoming',edge)
+
+
+# Synthetic calendars and costs, Wednesday 20 March 2024 at 13:00 Moscow.
+F = 1710928800000
+H = F+6*S
+A = F-2*S
+DAY = 1440*M
+TAIL = H+2*DAY
+
+
+def _print_at(item,t,price=10000,offset=0):
+    row = dict(timestamp=t,end=t+S,volumeContracts=2,tradingDate='2024-03-20',blockStart=A,
+               firstObservedMinuteOffset=offset,lastObservedMinuteOffset=4,
+               firstPositiveMinuteOffset=offset,lastPositiveMinuteOffset=4)
+    for k in ('open','high','low','close'):
+        row[k] = row['positiveVolume'+k.title()] = price
+    item['rows'].append(row)
+    return row
+
+
+def _signal(p,index,a,b,emission,name):
+    return dict(p.signal,id=name,instrumentId=p.slots[index]['seriesId'],targetId=f'{a}:{b}',
+                originalRelease=b,emittedAt=emission)
+
+
+def _early(start=A,end=H+3*S,family='GL',opening=0,direction=1):
+    from data_provider.moex_manifest import dated_id, UNITS
+    from moex_execution.chain_finance import PROFILES
+    p = Case(3)
+    p.request.update(start=start,end=end)
+    p.policy.update(capital=22000,reserve=1000)
+    p.x.clear()
+    p.signal = dict(p.ds[0],bandLow='10000',bandHigh='10000',direction=direction,
+                    stop=str(10000-direction*10),target=str(10000+direction*10))
+    p.ds.clear()
+    p.bundle.pop('priorSnapshotAt')
+    dates = ['2024-03-20','2024-06-19','2024-09-18']
+    for i,(item,s,r) in enumerate(zip(p.items,p.slots,p.rules)):
+        card = item['card']
+        sec = ('MM' if family=='MXI' else family)+'HMU'[i]+'4'
+        card.update(family=family,secId=sec,maturity=['2024-03-21','2024-06-20','2024-09-19'][i])
+        card['units']['price'] = UNITS[family]
+        card['dateEvidence'][1]['value'] = card['maturity']
+        sid = dated_id(card)
+        tick,mult,value = PROFILES[family]
+        snap = F+[1,92,183][i]*DAY+6*60*M
+        s.update(seriesId=sid,secId=sec,maturity=card['maturity'],eligibleAt=A,knownAt=A,
+                 lastTradeEnd=snap,snapshotAt=snap,tick=tick,multiplier=mult,tickValue=value,warmupStart=A)
+        r.update(id=sec,seriesId=sid,effectiveAt=A,knownAt=A,longInitial=10000,shortInitial=10000)
+        for k,v in zip(('entry','ordinary','liquidation','synthetic','expiry'),(17,23,113,37,311)):
+            r[k]['fixed'] = v
+        ctx = item['context']
+        ctx['assurance'].update(requestStart=A,requestEnd=TAIL)
+        ctx['coverage'][0].update(start=A,end=TAIL)
+        day = ctx['calendar']['dates'][0]
+        day['tradingDate'] = dates[0]
+        rev = day['revisions'][0]
+        rev['components'] = [phase(A,TAIL)]
+        rev['dateScope'].update(start=A,end=TAIL)
+        item['rows'].clear()
+    def edge(i):
+        return dict(family=family,**{k:v for k,v in p.slots[i].items()
+                    if k not in ('warmupStart','readiness','restrictions','support')})
+    first,last = int(start>=H),int(end>H)
+    pairs = [dict(oldId=p.slots[i]['seriesId'],nextId=p.slots[i+1]['seriesId'],knownAt=A,
+                  firstDate=dates[i],main=[[True,True]],oldWindow=True,nextOpening=True)
+             for i in range(last+1)]
+    p.bundle.update(schema='moex.fixed-rub.v2',family=family,transitionPolicy='previousMainDay',pairs=pairs,
+                    firstRoster=not first,predecessor=edge(0) if first else None,successor=edge(last+1))
+    for group in (p.items,p.rules,p.slots):
+        group[:] = group[first:last+1]
+    if not first:
+        for t in (A,F-S):
+            _print_at(p.items[0],t)
+        if opening is not None:
+            _print_at(p.items[0],F+opening*S,10001.2 if family=='GL' else 10001,2 if opening==5 else 0)
+        if start<F:
+            p.ds.append(_signal(p,0,A,F-S,F-S,'old'))
+    if last:
+        for t in (H,H+S,H+2*S):
+            _print_at(p.items[-1],t)
+    return p
+
+
+@pytest.mark.parametrize('family',['Si','MXI','CR','GL'])
+def test_c1_calendar(tmp_path,family):
+    p = _early(family=family,opening=None)
+    p.ds.clear()
+    p.slots[1]['eligibleAt'] = p.bundle['successor']['eligibleAt'] = H
+    d = p.prepare(tmp_path).document()
+    assert [s['readEnd'] for s in d['slices']]==[H,H+3*S]
+    assert d['slots'][0]['snapshotAt']==F+DAY+6*60*M
+    assert (d['pairs'][0]['freezeAt'],d['pairs'][0]['handoverAt'])==(F,H)
+    r = p.run(tmp_path)
+    assert r['completed'] and not r['fills'] and r['finalEquity']==22000
+    assert r['activations'][1]['activatedAt']==H
+
+
+def test_c1_latest_common_day(tmp_path):
+    p = _early(end=F)
+    pair, = p.bundle['pairs']
+    old = p.slots[0]
+    # Tuesday expiry, unequal schedules and no common weekend main session.
+    card = p.items[0]['card']
+    from data_provider.moex_manifest import dated_id
+    old['maturity'] = card['maturity'] = card['dateEvidence'][1]['value'] = '2024-03-26'
+    old['seriesId'] = p.rules[0]['seriesId'] = pair['oldId'] = dated_id(card)
+    old['snapshotAt'] = old['lastTradeEnd'] = F+6*DAY
+    p.ds.clear()
+    pair.update(firstDate='2024-03-22',main=[[True,True],[False,False],[False,True],[True,False]])
+    assert p.run(tmp_path)['transitions'][0]['handoverAt']==H+2*DAY
+    for flags in ([],pair['main'][:-1],pair['main']+[[False,False]],[[False,False]]*4,
+                  [[True,True]]*4,[[True,True]]+[[None,False]]*3,[[True,True]]+[[0,False]]*3):
+        pair['main'] = flags
+        with pytest.raises(AccountError):
+            p.prepare(tmp_path)
+    pair.update(firstDate='2024-03-24',main=[[True,True],[False,True]])
+    assert p.run(tmp_path)['transitions'][0]['freezeAt']==F+4*DAY
+    for key in ('oldWindow','nextOpening'):
+        pair[key] = False
+        with pytest.raises(AccountError,match='scheduled transition'):
+            p.prepare(tmp_path)
+        pair[key] = True
+
+
+def test_c1_closed_plan(tmp_path):
+    p = _early(F+3*S,H)
+    for change in (dict(priorSnapshotAt=None),dict(firstRoster=1),dict(successor=None),dict(pairs=[]),
+                   dict(transitionPolicy='auto'),dict(transitionPolicy='expiry')):
+        q = deepcopy(p)
+        q.bundle.update(change)
+        with pytest.raises(AccountError):
+            q.prepare(tmp_path)
+    for key,value in [('family','Si'),('eligibleAt',H+1),('knownAt',F+1),('listing','2024-03-21')]:
+        q = deepcopy(p)
+        q.bundle['successor'][key] = value
+        with pytest.raises(AccountError):
+            q.prepare(tmp_path)
+    for change in [dict(nextId='a'*64),dict(knownAt=F+1),dict(firstDate='20240320'),dict(freezeAt=F)]:
+        q = deepcopy(p)
+        q.bundle['pairs'][0].update(change)
+        with pytest.raises(AccountError):
+            q.prepare(tmp_path)
+    p.slots[0]['lastTradeEnd'] = H-1
+    with pytest.raises(AccountError,match='transition clocks'):
+        p.prepare(tmp_path)
+
+
+@pytest.mark.parametrize('opening',range(6))
+@pytest.mark.parametrize('direction,gross,equity,net,cash,dd',[
+    (1,240,22206,160,22160,[23,11103]),(-1,-240,21726,-320,21680,[4,275])])
+def test_c2_first_open(tmp_path,opening,direction,gross,equity,net,cash,dd):
+    p = _early(opening=opening,direction=direction)
+    t = F+opening*S
+    _print_at(p.items[0],t+S,10000+direction*5)
+    p.rules[0]['expiry']['fixed'] += opening
+    p.items[1]['rows'].clear()
+    _print_at(p.items[1],H+S,10100+opening)
+    r = p.run(tmp_path)
+    assert r['completed'] and not r['claims'] and r['transitionPolicy']=='previousMainDay'
+    d, = r['dispositions']
+    assert (d['riskCost'],d['fundingCost'])==(2080,21034)
+    entry,exit_fill = r['fills']
+    assert r['activations'][1]['firstOpenAt']==H+S
+    assert (entry['time'],entry['quantity'],entry['fee'])==(F-S,2*direction,34)
+    assert (exit_fill['time'],exit_fill['markSource'],exit_fill['price'])==(t,t+(2*M if opening==5 else 0),100012)
+    assert (exit_fill['fee'],exit_fill['reasons'],exit_fill['quantity'])==(46,['switch'],2*direction)
+    trade, = r['trades']
+    assert (trade['gross'],trade['net'],trade['fees'])==(gross,net,80)
+    initial,held,close,opening_mark,released = r['states']
+    assert (held['balance'],held['initialReserved'],held['maintenance'])==(21966,20000,10000)
+    assert (close['time'],opening_mark['time'],opening_mark['equity'])==(F,t,equity)
+    assert (released['initialReserved'],released['balance'],released['maintenance'])==(0,cash,0)
+    assert r['finalEquity']==cash and r['performance']['drawdown']==dd
+
+
+@pytest.mark.parametrize('protection',[None,'stop','target'])
+def test_c2_freeze_order(tmp_path,protection):
+    p = _early()
+    p.ds.append(_signal(p,0,F-S,F,F,'atF'))
+    if protection:
+        p.bar(1,10000,10011,9989 if protection=='stop' else 10000,10000)
+    else:
+        p.ds[0]['emittedAt'] += 1
+    r = p.run(tmp_path)
+    assert r['dispositions'][-1]['reason']=='switchFreeze'
+    if protection:
+        assert r['trades'][0]['reasons']==[protection] and r['fills'][1]['phase']=='bucketEnd'
+    else:
+        assert r['cancellations']==[dict(id='old',time=F,reason='switchFreeze')] and not r['fills']
+
+
+@pytest.mark.parametrize('direction',[-1,1])
+@pytest.mark.parametrize('delta',[-1,0,1])
+def test_c3_deadline(tmp_path,direction,delta):
+    p = _early(opening=None,direction=direction)
+    _print_at(p.items[0],H)
+    p.rules[0]['maxMarkAgeMs'] = H-(F-M)+delta-1
+    r = p.run(tmp_path)
+    assert not r['completed'] and r['finalEquity'] is r['performance'] is None
+    assert len(r['activations'])==1 and r['activations'][0]['retiredAt'] is None
+    assert r['unresolvedExposure']==2*direction and r['lastSupportedTime']==F
+    assert r['diagnostic']['balance']==21966 and r['diagnostic']['fees']==34
+    assert not r['claims'] and not r['trades'] and len(r['fills'])==1
+    if delta<0:
+        assert not r['exposureKnown'] and r['supportedThrough']==H-1 and not r['policyFailures']
+        assert r['unavailable'][0]['reason']=='staleMark'
+    else:
+        assert r['exposureKnown'] and r['supportedThrough']==H and not r['unavailable']
+        assert r['policyFailures']==[dict(reason='missedSwitchDeadline',time=H,phase='support',
+                                         seriesId=p.slots[0]['seriesId'],decisionId='old')]
+
+
+@pytest.mark.parametrize('mode',['stopGap','targetGap','held','postFee','embargo'])
+def test_c3_priority(tmp_path,mode):
+    p = _early(opening=None if mode=='held' else 0)
+    p.ds[0]['maxHoldingMs'] = S
+    if mode=='embargo':
+        p.ds[0]['emittedAt'] += 1
+    if mode=='postFee':
+        p.change(F)
+        p.rules[1]['ordinary']['fixed'] = 11103
+    else:
+        p.change(F,longInitial=15000,longMaintenance=13000)
+        if mode in ('stopGap','targetGap'):
+            price = 9989 if mode=='stopGap' else 10011
+            p.bar(2,price,price,price,price)
+        _closure(p,1415)
+    r = p.run(tmp_path)
+    if mode=='embargo':
+        assert r['cancellations']==[dict(id='old',time=F,reason='longBreakEmbargo')]
+        return
+    assert r['economicFailure'] and not r['completed']
+    assert r['breaches'][0]['phase']==('openAfterFee' if mode=='postFee' else 'incoming')
+    if mode=='held':
+        assert r['exposureKnown'] and r['unresolvedExposure']==2 and r['supportedThrough']==H
+    elif mode=='postFee':
+        assert r['finalEquity']==0 and r['fills'][-1]['fee']==22206
+    else:
+        fill = r['fills'][-1]
+        assert fill['ruleId']=='changed'+str(F) and fill['fee']==226
+        reasons = ['liquidation','longBreak','holdingLimit']
+        reasons.insert(0 if mode=='stopGap' else 3,mode)
+        assert fill['reasons']==reasons+['switch']
+
+
+def _closure(p,minutes,known=A,displace=False):
+    old = [phase(A,F+S),phase(F+S,TAIL,False)]
+    p.items[0] = revisions(p.items[0],[(A,True,old)])
+    if len(p.items)>1:
+        edge = H+minutes*M
+        p.items[1]['rows'].clear()
+        start = H+S if displace else H
+        new = [phase(A,start),phase(start,edge,False),phase(edge,TAIL)]
+        before = [] if known==A else [(A,True,[phase(A,TAIL)])]
+        p.items[1] = revisions(p.items[1],before+[(known,True,new)])
+
+
+@pytest.mark.parametrize('minutes,known,end,displace,miss',[
+    (1414,A,H+S,False,None),(1415,A,H+S,False,F),(1416,A,H+S,False,F),
+    (1415,H-1,H+S,False,H-1),(1415,H,H+S,False,H),(1415,H+1,H+S,False,None),
+    (1415,A,H,False,None),(1445,A,H+S,True,None)])
+def test_c4_cross_owner_duty(tmp_path,minutes,known,end,displace,miss):
+    p = _early(end=end,opening=None)
+    _closure(p,minutes,known,displace)
+    r = p.run(tmp_path)
+    assert r['exposureKnown'] and not r['unavailable'] and len(r['activations'])==1
+    *duties,deadline = r['policyFailures']
+    assert deadline['reason']=='missedSwitchDeadline'
+    assert [d['time'] for d in duties]==([] if miss is None else [miss])
+    if duties:
+        d, = duties
+        assert d['flatten']==F and d['start']==F+S and d['reopen']==H+minutes*M
+        assert d['phase']==('support' if known==H else 'incoming')
+        assert d['reason']==('missedLongBreakFlatten' if miss==F else 'lateKnownBreakNoOpportunity')
+
+
+@pytest.mark.parametrize('mode',['zero','unknown','split','flat','closed'])
+def test_c3_market(tmp_path,mode):
+    p = _early(opening=4)
+    t = F+2*S
+    if mode=='zero':
+        row = p.rows[-1]
+        row.update(volumeContracts=0)
+        for k in row:
+            if k.startswith('positiveVolume') or 'PositiveMinuteOffset' in k:
+                row[k] = None
+        t = F+4*S
+    elif mode in ('unknown','flat'):
+        if mode=='flat':
+            p.ds.clear()
+        ctx = p.items[0]['context']
+        span, = ctx['coverage']
+        ctx['coverage'] = [dict(span,end=t),dict(span,start=t+S)]
+    else:
+        edge = t+S if mode=='closed' else t+M
+        p.rows[-1]['blockStart'] = edge
+        p.items[0] = revisions(p.items[0],[(A,True,[phase(A,TAIL)]),
+            (F,True,[phase(A,t),phase(t,edge,False),phase(edge,TAIL)])])
+    r = p.run(tmp_path)
+    if mode=='closed':
+        assert r['completed'] and r['fills'][-1]['time']==F+4*S
+    else:
+        assert not r['completed'] and r['supportedThrough']==t and not r['policyFailures']
+        assert r['unavailable'][0]['reason']==('zeroVolume' if mode=='zero' else 'unsupported')
+        assert not r['trades']
+
+
+@pytest.mark.parametrize('start,end',[(A,F-S),(A,F),(A,F+3*S),(A,H),(A,H+S),(F-S,H+S),
+                                    (F,H+S),(F+S,H-S),(F+3*S,H+S),(H,H+S),(H+S,H+3*S),
+                                    (H+2*DAY-S,H+2*DAY)])
+def test_c4_stage(tmp_path,start,end):
+    p = _early(start,end,opening=3)
+    if end==F-S:
+        p.ds.clear()
+    r = p.run(tmp_path)
+    assert r['completed'] and not r['claims']
+    assert [a['activatedAt'] for a in r['activations']]==[start]+([H] if start<H<end else [])
+    assert r['activations'][0]['retiredAt']==(H if start<H<=end else None)
+    if start>=F or end<=F-S:
+        assert not r['fills']
+    else:
+        exit_fill = r['fills'][-1]
+        assert exit_fill['time']==min(end,F+3*S) and exit_fill['synthetic']==(end<=F+3*S)
+        assert exit_fill['fee']==(74 if end<=F+3*S else 46)
+
+
+@pytest.mark.parametrize('discovery',[H,H+1,H+3*S])
+def test_c4_consumption(tmp_path,discovery):
+    p = _early(H)
+    p.slots[0]['eligibleAt'] = p.bundle['successor']['eligibleAt'] = H
+    p.notice('roster',discovery,A)
+    p.bundle['amendments'][0]['seriesId'] = p.bundle['predecessor']['seriesId']
+    u, = p.run(tmp_path)['unavailable']
+    assert (u['start'],u['detectedAt'],u['affectedPhase'])==(H,discovery,'activation')
+    p = _early(opening=None)
+    p.notice('roster',discovery,A)
+    p.bundle['amendments'][0]['seriesId'] = p.slots[1]['seriesId']
+    r = p.run(tmp_path/'deadline')
+    assert r['unavailable'][0]['start']==A and r['exposureKnown']==(discovery>H)
+    assert bool(r['policyFailures'])==(discovery>H) and r['supportedThrough']==H
+
+
+def test_c4_consecutive(tmp_path):
+    p = _early()
+    f2 = F+91*DAY
+    h2 = f2+6*S
+    p.request['end'] = h2+S
+    boundary = p.bundle['successor']
+    slot = dict(deepcopy(p.slots[-1]),**{k:v for k,v in boundary.items() if k!='family'})
+    p.slots.append(slot)
+    p.rules.append(dict(p.rules[-1],id='GLU4',seriesId=slot['seriesId']))
+    item = deepcopy(p.items[-1])
+    item['card'].update(secId='GLU4',maturity='2024-09-19')
+    item['card']['dateEvidence'][1]['value'] = '2024-09-19'
+    item['rows'].clear()
+    p.items.append(item)
+    from data_provider.moex_manifest import dated_id
+    card = dict(item['card'],secId='GLZ4',maturity='2024-12-19')
+    p.bundle['successor'] = dict(boundary,secId='GLZ4',maturity=card['maturity'],seriesId=dated_id(card),
+                                  lastTradeEnd=F+275*DAY,snapshotAt=F+275*DAY)
+    p.bundle['pairs'].append(dict(p.bundle['pairs'][0],oldId=slot['seriesId'],nextId=dated_id(card),
+                                  firstDate='2024-09-18'))
+    for item in p.items[1:]:
+        ctx = item['context']
+        rev = ctx['calendar']['dates'][0]['revisions'][0]
+        ctx['assurance']['requestEnd'] = ctx['coverage'][0]['end'] = h2+S
+        rev['components'][0]['end'] = rev['dateScope']['end'] = h2+S
+    for t in (f2-2*S,f2-S,f2):
+        _print_at(p.items[1],t)
+    p.ds.append(_signal(p,1,f2-2*S,f2-S,f2-S,'second'))
+    r = p.run(tmp_path)
+    assert r['completed'] and [x['exitTime'] for x in r['trades']]==[F,f2]
+    assert [a['activatedAt'] for a in r['activations']]==[A,H,h2]
+    assert not r['claims'] and r['performance']['fees']==160 and r['finalEquity']==22080
+    p.bundle['pairs'][1].update(firstDate='2024-03-20',main=[[True,True]]+[[True,False]]*91)
+    with pytest.raises(AccountError,match='transition clocks'):
+        p.prepare(tmp_path)
+
+
+@pytest.mark.parametrize('mode',['short','gap','withdraw','unused','last','tail','cutoff'])
+def test_c5_tail(tmp_path,mode):
+    p = _early()
+    item = p.items[0]
+    ctx = item['context']
+    ctx['coverage'][0]['end'] = H-int(mode=='gap')
+    if mode in ('withdraw','unused','cutoff'):
+        edge = H-int(mode!='unused')
+        known = p.request['end'] if mode=='cutoff' else H+1
+        p.items[0] = revisions(item,[(A,True,[phase(A,TAIL)]),
+                                    (known,True,[phase(A,edge),phase(edge,TAIL,False)])])
+    if mode in ('last','tail'):
+        p.slots[0]['restrictions'] = [dict(start=H-int(mode=='last'),end=H+S,knownAt=H+1,
+                                          reason='halt',sourceRefs=['scenario'])]
+    r = p.run(tmp_path)
+    assert r['completed']==(mode in ('short','unused','tail','cutoff'))
+    if mode=='short':
+        for k in ('pairs','firstRoster','predecessor','successor'):
+            del p.bundle[k]
+        p.bundle.update(transitionPolicy='expiry',priorSnapshotAt=None)
+        r = p.run(tmp_path)
+        assert not r['completed'] and r['supportedThrough']==H
+    elif mode in ('withdraw','last'):
+        u, = r['unavailable']
+        assert u['detectedAt']==H+1 and u['end']==H and u['affectedPhase']=='incoming'
+
+
+@pytest.mark.parametrize('start',[H,H+S,H+2*S])
+def test_c5_origin(tmp_path,start):
+    p = _early(start)
+    _print_at(p.items[0],H-S)
+    p.items[0]['rows'].sort(key=lambda row:row['timestamp'])
+    p.slots[0]['readiness'] = [dict(seedAt=H-S,feature='ma',lookback=2)]
+    p.ds.extend([_signal(p,0,H-S,H,start+1,'early'),_signal(p,0,H,H+S,max(start,H+S),'fresh')])
+    r = p.run(tmp_path)
+    assert {d['id']:d['reason'] for d in r['dispositions']}==dict(early='preActivation',fresh='filled')
+    assert r['activations'][0]['firstReadyAt']==r['fills'][0]['time']==max(start,H+S)
+    p.ds[0]['instrumentId'] = p.bundle['predecessor']['seriesId']
+    with pytest.raises(AccountError,match='foreign'):
+        p.prepare(tmp_path)
+
+
+@pytest.mark.parametrize('tf',[60,240,1440])
+@pytest.mark.parametrize('start',[H,H+S])
+def test_c5_spanning(tmp_path,tf,start):
+    a,b = (F-180*M if tf==240 else F),F+60*M
+    p = _early(start,b+2*S)
+    p.request['timeframeMinutes'] = tf
+    p.slots[0]['warmupStart'] = a
+    item = p.items[0]
+    ctx = item['context']
+    ctx['assurance']['requestStart'] = ctx['coverage'][0]['start'] = a
+    day, = ctx['calendar']['dates']
+    rev, = day['revisions']
+    rev['dateScope']['start'] = rev['components'][0]['start'] = a
+    item['rows'].clear()
+    _print_at(item,H)['blockStart'] = a
+    _print_at(item,b)['blockStart'] = a
+    p.ds.append(_signal(p,0,a,b,b,'spanning'))
+    if tf==1440:
+        rev['dateScope']['end'] = rev['components'][0]['end'] = b
+        for i in range(2):
+            t = b+i*S
+            ctx['calendar']['dates'].append(dict(tradingDate=f'2024-03-{21+i}',revisions=[
+                dict(rev,dateScope=dict(rev['dateScope'],start=t,end=t+S),components=[phase(t,t+S)])]))
+            if i:
+                _print_at(item,t)
+            item['rows'][-1].update(blockStart=t,tradingDate=f'2024-03-{21+i}')
+        p.ds.append(_signal(p,0,b,b+S,b+S,'daily'))
+    r = p.run(tmp_path)
+    assert r['dispositions'][0]['reason']=='preActivation'
+    assert r['activations'][0]['firstReadyAt']==(b+S if tf==1440 else None)
+    assert [x['time'] for x in r['fills'] if x['kind']=='entry']==([b+S] if tf==1440 else [])
+
+
+@pytest.mark.parametrize('mode',['gap','short','delayed','unused','seed'])
+def test_c5_history(tmp_path,mode):
+    p = _early(start=F)
+    p.ds.clear()
+    new = p.items[1]
+    if mode in ('gap','short'):
+        p.slots[1]['readiness'] = [dict(seedAt=H-S,feature='ma',lookback=5)]
+        if mode=='gap':
+            ctx = new['context']
+            span, = ctx['coverage']
+            ctx['coverage'] = [dict(span,end=H-1),dict(span,start=H)]
+        r = p.run(tmp_path)
+        assert r['completed']==(mode=='short')
+        if mode=='short':
+            assert r['activations'][1]['firstReadyAt'] is None
+        else:
+            assert r['unavailable'][0]['reason']=='missingWarmup'
+        return
+    if mode=='delayed':
+        new['rows'].pop(1)
+        p.ds.extend([_signal(p,1,H,H+S,H+S,'new'),_signal(p,0,A,F-S,H+S+M,'late')])
+        r = p.run(tmp_path)
+        assert [x['reason'] for x in r['dispositions']]==['filled','retired']
+        assert not r['cancellations'] and r['fills'][0]['time']==H+2*S
+        p.ds[1].update(targetId=f'{H}:{H+S}',originalRelease=H+S)
+        with pytest.raises(AccountError,match='unknown or duplicate release'):
+            p.prepare(tmp_path)
+        return
+    # Separate the withdrawn origin from the trading block and its anchor.
+    a = A-2*S
+    p.request['start'] = F-S
+    p.slots[0]['warmupStart'] = a
+    item = p.items[0]
+    ctx = item['context']
+    ctx['assurance']['requestStart'] = ctx['coverage'][0]['start'] = a
+    ctx['calendar']['dates'][0]['revisions'][0]['dateScope']['start'] = a
+    _print_at(item,a)['blockStart'] = a
+    p.rows.sort(key=lambda r:r['timestamp'])
+    parts = [phase(a+S,A,False),phase(A,TAIL)]
+    p.items[0] = revisions(item,[(a,True,[phase(a,a+S),*parts]),(H+1,True,[phase(a,a+S,False),*parts])])
+    if mode=='seed':
+        p.slots[0]['readiness'] = [dict(seedAt=a,feature='ma',lookback=2)]
+        p.ds.append(_signal(p,0,A,F-S,F-S,'used'))
+    p.ds.append(_signal(p,0,a,a+S,F,'ignored'))
+    r = p.run(tmp_path)
+    assert r['dispositions'][-1]['reason']=='switchFreeze'
+    assert bool(r['unavailable'])==(mode=='seed')
+    if mode=='seed':
+        assert r['unavailable'][0]['reason']=='releasedTargetContradiction'
+
+
+def test_c6_transport(tmp_path):
+    from tools.pattern_lab.moex_accounts import ChainAccountJob,run_jobs
+    from tools.pattern_lab.configuration_study.codec import encode,decode
+    from moex_execution import execute_chain,validate_chain,PreparedChain
+    cases = [_early(),_early(opening=None),_early(opening=None)]
+    cases[-1].ds.clear()
+    inputs = [p.prepare(tmp_path/str(i)) for i,p in enumerate(cases)]
+    direct = [execute_chain(q) for q in inputs]
+    assert [r['completed'] for r in direct]==[True,False,True]
+    spawned = run_jobs([ChainAccountJob(q) for q in inputs],workers=2)
+    assert sorted(spawned,key=lambda r:r['inputId'])==sorted(direct,key=lambda r:r['inputId'])
+    for q,r in zip(inputs,direct):
+        assert validate_chain(PreparedChain(q.raw),decode(*encode(r)))
+
+
+def test_c6_resealed(tmp_path,monkeypatch):
+    from moex_execution import execute_chain,validate_chain,PreparedChain,chain_execution
+    from moex_execution.contracts import digest,economic,bounded_json
+    p = _early()
+    cases = [p,_early(opening=None),_early(H)]
+    inputs = [case.prepare(tmp_path/str(i)) for i,case in enumerate(cases)]
+    normal,missed,_ = inputs
+    good,bad = map(execute_chain,inputs[:2])
+    for q in inputs:
+        for field in ('policy','gap','owner','clock','edge'):
+            d = q.document()
+            if field=='policy':
+                d['transitionPolicy'] = 'expiry'
+            elif field=='gap':
+                d['pairs'][0]['main'].clear()
+            elif field=='owner':
+                d['slices'][0]['readEnd'] += S
+            elif field=='clock':
+                d['pairs'][0]['handoverAt'] += S
+            else:
+                (d['predecessor'] or d['successor'])['seriesId'] = 'c'*64
+            d['inputId'] = digest(economic(d))
+            with pytest.raises(AccountError):
+                PreparedChain(bounded_json(d))
+    p.bundle['pairs'][0]['knownAt'] -= 1
+    other = p.prepare(tmp_path/'0')
+    assert other.document()['inputId']!=normal.document()['inputId']
+    monkeypatch.setattr(chain_execution._Account,'run',lambda self:pytest.fail('executor called'))
+    for q,r in [(normal,good),(missed,bad)]:
+        assert validate_chain(q,r)
+    with pytest.raises(AccountError):
+        validate_chain(other,good)
+    for field in ('policy','owner','fill','fee','ledger','erase','exposure','fake'):
+        q,r = (missed,deepcopy(bad)) if field in ('erase','exposure','fake') else (normal,deepcopy(good))
+        if field=='policy':
+            r['transitionPolicy'] = 'expiry'
+        elif field=='owner':
+            r['activations'][0]['retiredAt'] += S
+        elif field=='fill':
+            r['fills'][-1]['time'] = H
+        elif field=='fee':
+            r['fills'][-1]['fee'] *= 2
+        elif field=='ledger':
+            r['states'][-1]['balance'] += 1
+        elif field=='erase':
+            r['policyFailures'].clear()
+        elif field=='exposure':
+            r['exposureKnown'] = False
+        else:
+            r['trades'].append(dict(good['trades'][0],seriesId=p.slots[1]['seriesId'],entryTime=H,exitTime=H+S))
+        r.pop('resultId')
+        r['resultId'] = digest(r)
+        with pytest.raises(AccountError):
+            validate_chain(q,r)
+
+
+def test_c6_expiry_and_projection(tmp_path):
+    p = Case()
+    v1 = p.prepare(tmp_path).document()
+    p.bundle.update(schema='moex.fixed-rub.v2',transitionPolicy='expiry')
+    v2 = p.prepare(tmp_path).document()
+    assert v1['inputId']==v2['inputId'] and v1['provenance']!=v2['provenance']
+    assert p.run(tmp_path)['claims']
+    q = _early()
+    original = q.prepare(tmp_path/'early').document()
+    q.change(H)
+    q.notice('rule',H,H,q.rules[1]['id'])
+    changed = q.prepare(tmp_path/'early').document()
+    assert original['inputId']==changed['inputId'] and original['provenance']!=changed['provenance']
+    q.rules[1]['expiry']['fixed'] = -1
+    with pytest.raises(AccountError):
+        q.prepare(tmp_path/'early')
+
+
+def test_c1_boundary_proof(tmp_path):
+    from data_provider.moex_manifest import dated_id
+    p = _early(end=F)
+    p.bundle['pairs'].clear()
+    with pytest.raises(AccountError,match='transition pairs'):
+        p.prepare(tmp_path)
+    q = _early(end=F)
+    edge = q.bundle['successor']
+    card = dict(q.items[0]['card'],secId=edge['secId'],listing='2024-03-21',maturity=edge['maturity'])
+    edge.update(listing=card['listing'],seriesId=dated_id(card))
+    q.bundle['pairs'][0]['nextId'] = edge['seriesId']
+    with pytest.raises(AccountError,match='transition lifetimes'):
+        q.prepare(tmp_path)
+    q = _early(end=F)
+    q.notice('roster',F,A)
+    q.bundle['amendments'][0]['seriesId'] = q.bundle['successor']['seriesId']
+    u, = q.run(tmp_path)['unavailable']
+    assert (u['dependency'],u['start'],u['detectedAt'])==('roster',A,F)
+
+
+def test_c4_stage_inside_attempts(tmp_path):
+    p = _early(start=F+S,end=F+4*S,opening=2)
+    p.ds.append(_signal(p,0,A,F-S,F+S,'old'))
+    r = p.run(tmp_path)
+    assert r['completed'] and not r['fills'] and r['dispositions'][0]['reason']=='switchFreeze'
+    p = _early(end=F+3*S,opening=2)
+    assert p.run(tmp_path/'before')['fills'][-1]['reasons']==['switch']
+    p = _early(end=H,opening=5)
+    assert p.run(tmp_path/'last')['fills'][-1]['markSource']==H-3*M

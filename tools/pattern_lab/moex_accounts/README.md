@@ -1,7 +1,7 @@
 # Dated MOEX research accounts
 
 The dedicated Python API supports a single pre-expiry MXI account (v4) and a
-fixed-RUB chain for one family at a time (chain v1). Both use the guarded v3
+fixed-RUB chain for one family at a time (chain v2). Both use the guarded v3
 market reader and the existing one/two-worker path. Configuration Study,
 Strategy Screen, crypto accounts and reports keep their own admission rules.
 
@@ -82,7 +82,7 @@ scenario](chain_example.py) and [financial admission](../../../src/moex_executio
 All margins and fees are explicit hypothetical costs in kopecks. Keep the
 financial bundle and evidence outside the managed pack.
 
-* Use 1 to 1,024 dated slots in strict snapshot order. Include the immediate
+* Use 1 to 1,024 dated slots in strict snapshot order. For expiry include the immediate
   predecessor if its snapshot is exactly start. A null priorSnapshotAt
   asserts the beginning of the roster. Otherwise supply the preceding
   snapshot strictly before start. Each slot binds dated ID and exact SECID,
@@ -104,8 +104,8 @@ financial bundle and evidence outside the managed pack.
   rateDenominator and aggregation (perOrder or perContract). A positive
   proportional charge rounds to nearest kopeck with ties upward at the
   declared aggregation level. Expiry accepts only a zero proportional rate.
-  It posts the fixed charge once at retirement.
-* Provide one expiry for each in-period retirement, including at end.
+  Only expiry settlement posts that charge.
+* In expiry mode provide one expiry for each in-period retirement, including at end.
   Supply finalToken, observedAt, usableAt, completionAt, priceAuthority,
   useAuthority, completionAuthority, priceRefs and completionRefs. Use null
   fields and empty references for absent facts. A price needs both clocks.
@@ -138,7 +138,7 @@ trades, successors, charges and margins do not certify historical execution.
 March 2023 observations are arithmetic controls only. BR and FX are excluded.
 
 GL is a dated quarterly one-gram RUB scenario. Supply its clocks and final
-token explicitly. Keep authority at scenario and selection references empty.
+token explicitly for expiry. Keep authority at scenario and selection references empty.
 Positive-volume v3 float64 OHLC and decision prices must scale exactly to
 0.1 RUB ticks. Earlier raw decimal precision is lost at normalization.
 Each final token must yield positive whole kopecks per contract at ×100,
@@ -148,8 +148,94 @@ Guarded preparation checks every retained slot against any matching pack
 card, including absent-series declarations and retirement at account start.
 Managed acquisition ranges may share a calendar. The chain stores distinct,
 sorted coverage IDs while the provider retains every reference in order.
+Repeated coverage references require reconstructed provider assurance and
+exactly one valid `moex.collection.` tag among all tags with that prefix.
+Financial references remain unique. Run full managed verification separately.
 Restored inputs validate their own roster and references. Authenticate
 provenance separately and prepare again when implementation hashes change.
+
+### Choose the transition policy
+
+Use one policy throughout the account. The original closed v1 request
+selects expiry. In v2 supply transitionPolicy explicitly. These two literal
+requests reuse the records and request from `scenario()` above. The second
+keeps one Si owner and a proof-only neighbour, with hypothetical lifetimes
+and a short, flat January stage. Use each with the original synthetic pack.
+
+```python
+records, request = scenario()
+base = request["bundle"]
+expiry = dict(request, bundle=dict(base, schema="moex.fixed-rub.v2",
+                                   transitionPolicy="expiry"))
+a = request["start"]
+old, new = base["slots"][:2]
+old = dict(old, lastTradeEnd=1584633600000, snapshotAt=1584633600000)
+edge = {k:v for k,v in new.items()
+        if k not in ("warmupStart", "readiness", "restrictions", "support")}
+edge.update(family="Si", lastTradeEnd=1592496000000, snapshotAt=1592496000000)
+early = dict(request, decisions=[], bundle=dict(
+    schema="moex.fixed-rub.v2", family="Si", transitionPolicy="previousMainDay",
+    slots=[old], firstRoster=True, predecessor=None, successor=edge,
+    pairs=[dict(oldId=old["seriesId"], nextId=edge["seriesId"], knownAt=a,
+                firstDate="2020-03-18", main=[[True, True]],
+                oldWindow=True, nextOpening=True)],
+    rules=base["rules"][:1], expiries=[], amendments=[], selections=[]))
+```
+
+For previousMainDay omit priorSnapshotAt. Supply every adjacent pair
+in physical order. Use the same identity fields as a slot plus family
+and omit the four trading fields shown above for both boundary members.
+Use firstRoster=True only at the beginning of the roster. Otherwise
+include the actual predecessor and its pair with H at or before start.
+Every owner needs its own outgoing pair. Include the next trading slot
+when H is strictly before end. Stop with a proof-only successor at the
+first H at or beyond end. Neither boundary needs a price or indicator read.
+
+Each daily [old, next] row declares main trading on one consecutive MSK
+civil date from firstDate through the day before old maturity. Only the
+first row can have two true flags. Exclude weekend-only sessions and count
+special main days. Supply 1 to 10,000 rows per pair, at most 100,000 total.
+Both window assertions must hold on that latest common day. F is 13:00
+MSK (10:00 UTC), H is 13:30. Both identities and the plan must be known by
+the earlier of F and start. Callers must establish roster completeness,
+date and session truth, availability, ticker identity and consistency
+across stages. Preserve actual snapshot, last trade and eligibility clocks.
+The plan never moves with the prints. Authenticate all three selectors for
+each reconstructed identity even when no settlement enters the ledger.
+
+Each stage starts flat. After elapsed protection, discoveries and risk or
+embargo cancellations, F cancels pending entries and blocks new old-series
+signals (`switchFreeze`, then `retired` from H). Exit the full position at
+the first supported positive opening in the six buckets 13:00 through
+13:25 MSK. Use its actual minute offset for mark source. Ordered reasons
+are stopGap, liquidation, longBreak, holdingLimit, targetGap, switch.
+Charge liquidation when owed and ordinary otherwise. Carry cash, costs
+and risk history. There is no expiry charge, claim, transfer or automatic
+new entry. Pre-H history can seed features. A new signal needs a complete
+same-series origin starting at or after H even for a later stage start.
+
+Require actual support through min(H, end) exclusive, even while flat.
+A covered empty interval or supported closure can consume a chance.
+Continue connected calendar proof through the first whole displacing
+opening, a hole or H. At end = H the successor supplies no duty calendar.
+Extending end past H can therefore create an earlier cross-owner duty.
+Track both identities at first use, including a binding duty. Calendar
+and restriction notices count strictly before end, financial challenges
+through end inclusive. A later notice can still dispute elapsed evidence.
+
+An earlier end uses the ordinary terminal rules. At H, after incurred
+duties, a supported survivor stops with `missedSwitchDeadline` in
+policyFailures even at end. Exposure stays known and signed at H with
+the last real sample, null final equity and null performance. No later
+attempt or activation follows. Ordinary support loss can instead leave
+exposure unknown. A successful flat retirement permits activation only
+before end. The ledger records transitionPolicy and the planned clocks
+in transitions. Use activations, fills and policyFailures to see which
+events actually happened.
+
+Reprepare old chains and any source-bound single-series inputs affected
+by shared worker changes. Keep trusted inputId and bundleId outside the
+result to detect replacement of an internally consistent scenario.
 
 ### Required history in a chain
 
@@ -212,7 +298,7 @@ as v4.
 
 Chain preparation keeps connected schedule evidence through a binding
 closure or a displacing whole opening, even beyond the price cutoff.
-Only owners needed to prove an action are consumed for it. A predecessor
+Only owners needed to prove an action are consumed for it. In expiry mode a predecessor
 retiring exactly at start supplies boundary proof if it delays activation.
 The first exposed piece of a split can lose support. An unannounced
 coverage gap has no publication time. A withdrawal can predate detection.
@@ -258,7 +344,7 @@ honor outgoing protection, snapshot and due claim facts, then synthetically
 close only a remaining supported future with the outgoing tariff. No new
 opening or successor is admitted at end. A pending claim stays pending.
 
-PreparedChain owns canonical `moex.chain-input.v1` bytes. Its economic inputId
+PreparedChain owns canonical `moex.chain-input.v2` bytes. Its economic inputId
 binds projected dependencies and fixed implementation sources. Provenance
 bundleId binds the complete input bundle, sorted evidence digests, generation
 and ordered reader bindings. Changed unused evidence can therefore change
@@ -331,9 +417,9 @@ date completeness and unobserved evidence of anchor establishment. Replay shares
 the evidence indexes, calendar geometry, witness and record helpers.
 It checks fills, decisions and accounting in a separate financial fold.
 
-The `moex.chain-result.v1` ledger records activations, history, fills, trades,
+The `moex.chain-result.v2` ledger records activations, history, fills, trades,
 claims, states, breaches, policy failures, coverage and loss witnesses.
-supportedThrough is the first loss clock or end. lastSupportedTime is the
+supportedThrough is the first loss, missed switch deadline or end. lastSupportedTime is the
 last prefix sample. Diagnostic facts freeze there. A proved claim can still
 reconcile after an age gap. To prove final equity in that case, the claim
 must block trading through discharge exactly at end. During the hold,

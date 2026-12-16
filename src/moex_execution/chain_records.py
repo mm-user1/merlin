@@ -41,6 +41,7 @@ class Records:
         self.histories = set()
         self.witnesses = set()
         self.freeze = None
+        self.deadline = False
         self.proof = []
         self.proved_until = None
         self.amounts = 0
@@ -111,6 +112,18 @@ class Records:
                     start=t if start is None else start,end=t if end is None else end,knownAt=knownAt,
                     decisionId=decision,targetId=target,dependency=dependency,affectedPhase=affected or phase,
                     lastSupportedTime=last['time'],lastSupportedPhase=last['phase']))
+
+    def missed_switch(self,t,sid,decision):
+        # Freeze the last supported sample without declaring a market-data loss.
+        self.deadline = True
+        self.freeze = (t,'support',self.arrays['states'][-1],self.amounts,
+                       len(self.arrays['trades']),len(self.arrays['states']))
+        self.add('policyFailures',dict(seriesId=sid,decisionId=decision,time=t,phase='support',
+                                       reason='missedSwitchDeadline'))
+
+    def roster(self,sid,t,phase):
+        # Each adjacent pair proves one edge of this owner's trading interval.
+        return all([self.use(member,'roster',t,phase) for member in self.timeline.rosters[sid]])
 
     def use(self, sid, dep, t, phase, decision=None):
         key = sid,dep
@@ -185,7 +198,8 @@ class Records:
     def published_duty(self,duty,t,phase):
         # A miss can stand without an endpoint. Only an assertion of the
         # complete endpoint consumes its additional roster dependencies.
-        owners = self.timeline.endpoint_owners(t,duty)
+        owners = {member for sid in self.timeline.endpoint_owners(t,duty)
+                  for member in self.timeline.rosters[sid]}
         if any(self.timeline.amendments.get((sid,'roster'),c.MAX_STAMP+1) <= t for sid in owners):
             return dict(duty,reopen=None)
         for sid in owners:
@@ -201,7 +215,7 @@ class Records:
         for d in doc['decisions']:
             if d['id'] not in self.latest:
                 c.require(self.lost,'missing disposition')
-                self.decision(d,through,phase,'unprocessed','unavailablePrefix')
+                self.decision(d,through,phase,'unprocessed','missedSwitchDeadline' if self.deadline else 'unavailablePrefix')
             self.add('dispositions',self.latest[d['id']])
         arrays['decisionHistory'].sort(key=lambda h:(h['time'],PHASES.index(h['phase']),
                      rank[h['disposition']['seriesId']],h['disposition']['id']))
@@ -220,9 +234,11 @@ class Records:
         complete = not (self.failed or self.lost or arrays['policyFailures'] or q or pending_claim)
         proven = not self.lost or (arrays['claims'] and arrays['claims'][-1]['recognizedAt'] == end
                   and self.proved_until == end)
-        value = dict(schema=RESULT,inputId=doc['inputId'],bundleId=doc['provenance']['bundleId'],
+        transitions = [{k:p[k] for k in ('oldId','nextId','freezeAt','handoverAt')} for p in doc.get('pairs',())]
+        value = dict(schema=RESULT,transitionPolicy=doc['transitionPolicy'],transitions=transitions,
+                     inputId=doc['inputId'],bundleId=doc['provenance']['bundleId'],
                      sources=doc['sources'],family=doc['family'],**arrays,completed=complete,
-                     economicFailure=self.failed,unresolvedExposure=q,exposureKnown=not (q and self.lost),
+                     economicFailure=self.failed,unresolvedExposure=q,exposureKnown=self.deadline or not (q and self.lost),
                      finalEquity=balance if proven and not pending_claim and not q else None,
                      lastSupportedTime=last['time'],supportedThrough=through,
                      performance=facts if complete else None,diagnostic=facts)

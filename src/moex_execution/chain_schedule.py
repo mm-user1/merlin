@@ -3,7 +3,7 @@ from bisect import bisect_right
 from collections import defaultdict
 
 from . import contracts as c
-from .chain_finance import schedule
+from .chain_finance import schedule, identities
 from .chain_contracts import MARKERS, prefix, required_piece
 from .schedule import encounters, scheduled_eligible, scheduled_runs, normalized
 from .execution import parts_at, frame_at
@@ -25,7 +25,7 @@ def duty_spans(windows, time):
     spans = []
     for w in windows:
         s = w.slot
-        last, snapshot = s['lastTradeEnd'], s['snapshotAt']
+        last, snapshot = w.period.trade_end, w.period.retirement
         wait = w.begin_wait
         if wait < w.active:
             spans.append(closed_span(wait,w.active,s))
@@ -84,20 +84,25 @@ def duty_spans(windows, time):
 
 
 class Window:
-    def __init__(self, slot, active, prior, data, doc, decisions, rules):
+    def __init__(self, period, data, doc, decisions, rules):
+        self.period = period
+        slot, active, prior = period.slot, period.active, period.prior
         self.slot, self.active, self.data = slot, active, data
         self.sid = slot['seriesId']
         self.begin_wait = prior if prior is not None else doc['start']
         self.begin = max(active,doc['start'])
-        self.stop = min(slot['lastTradeEnd'],doc['end'])
-        self.end = min(slot['snapshotAt'],doc['end'])
+        self.stop = min(period.trade_end,doc['end'])
+        self.end = min(period.retirement,doc['end'])
         self.rows = {r['time']:r for r in data['rows']}
         self.rules = rules
         self.rule_times = [r['effectiveAt'] for r in rules]
         self.targets = data['targets']
         self.index = {t['id']:i for i,t in enumerate(self.targets)}
         self.seed = min((f['seedAt'] for f in data['readiness']),default=None)
-        _,_,self.ready,self.first = prefix(self.targets,data['readiness'],decisions,active,doc['start'],self.stop)
+        _,_,self.ready,self.first = prefix(self.targets,data['readiness'],decisions,period,doc['start'],self.stop)
+
+    def frozen(self,t):
+        return self.period.freeze is not None and self.period.freeze <= t < self.period.retirement
 
     def history_gap(self,frame):
         """First contiguous unsupported piece in the declared seed window."""
@@ -175,7 +180,12 @@ class Window:
 class Timeline:
     def __init__(self, doc):
         self.start,self.end = start,end = doc['start'],doc['end']
-        self.rank = {s['seriesId']:i for i,s in enumerate(doc['slots'])}
+        self.rank = {s['seriesId']:i for i,s in enumerate(identities(doc))}
+        self.rosters = {sid:[sid] for sid in self.rank}
+        for pair in doc.get('pairs',()):
+            old,new = pair['oldId'],pair['nextId']
+            self.rosters[old].append(new)
+            self.rosters[new].append(old)
         self.emissions = defaultdict(list)
         self.revisions = defaultdict(list)
         self.discovered = defaultdict(list)
@@ -191,9 +201,9 @@ class Timeline:
         self.endpoints = {}
         self.boundary = None
         slots = doc['slots']
-        if len(slots) > 1 and slots[0]['snapshotAt'] == start and slots[1]['eligibleAt'] < start:
+        if doc['transitionPolicy']=='expiry' and len(slots) > 1 and slots[0]['snapshotAt'] == start and slots[1]['eligibleAt'] < start:
             self.boundary = slots[0]['seriesId']
-        self.snapshots = []
+        self.boundaries = []
         rules, decisions = defaultdict(list), defaultdict(list)
         times = {start,end}
         for d in doc['decisions']:
@@ -211,14 +221,15 @@ class Timeline:
             self.challenges[a['discoveredAt']].append((a['seriesId'],dep))
             times.add(a['discoveredAt'])
         slices = {m['seriesId']:m for m in doc['slices']}
-        for slot,active,prior in schedule(doc['slots'],doc['priorSnapshotAt']):
-            sid = slot['seriesId']
+        for period in schedule(doc):
+            sid = period.slot['seriesId']
             if sid not in slices:
                 continue
-            w = Window(slot,active,prior,slices[sid],doc,decisions[sid],rules[sid])
+            w = Window(period,slices[sid],doc,decisions[sid],rules[sid])
             self.windows[sid] = w
-            self.snapshots.append(slot['snapshotAt'])
-            self.retiring[slot['snapshotAt']] = w
+            self.boundaries.append(period.retirement)
+            self.retiring[period.retirement] = w
+            times.add(period.freeze)
             times.update((w.begin,w.stop,w.end,w.first,ceil(w.begin),w.stop//STEP*STEP))
             for r in w.rows.values():
                 times.update((r['time'],r['end']))
@@ -278,8 +289,8 @@ class Timeline:
         self.clocks = sorted(t for t in times if t is not None and start <= t <= end)
 
     def owner(self,t):
-        i = bisect_right(self.snapshots,t)
-        return self.retiring[self.snapshots[i]] if i < len(self.snapshots) else None
+        i = bisect_right(self.boundaries,t)
+        return self.retiring[self.boundaries[i]] if i < len(self.boundaries) else None
 
     def duty_id(self,t,duty):
         return self.duty_ids[self.changes[bisect_right(self.changes,t)-1],duty['start']]

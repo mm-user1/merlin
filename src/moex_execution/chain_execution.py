@@ -136,9 +136,10 @@ class _Account:
     def decide(self,t,d,embargo):
         w = self.tl.windows[d['instrumentId']]
         i = w.index[d['targetId']]
-        reason = ('retired' if t >= w.slot['lastTradeEnd'] else
+        reason = ('retired' if t >= w.period.trade_end else
+                  'switchFreeze' if w.frozen(t) else
                   'inactiveSeries' if t < w.active else
-                  'preActivation' if w.active >= self.tl.start and
+                  'preActivation' if (w.period.origin_floor or w.active >= self.tl.start) and
                   (w.targets[i]['start'] < w.active or d['originalRelease'] < w.active) else
                   'notReady' if i < w.ready else 'held' if self.position else
                   'economicFailure' if self.log.failed else 'pendingSettlement' if self.claim else
@@ -187,7 +188,7 @@ class _Account:
             self.mark_state(t,'entryAfterFee')
 
     def require_break(self,owners,t,phase):
-        return all(self.log.use(owner,'roster',t,phase) for owner in owners)
+        return all(self.log.roster(owner,t,phase) for owner in owners)
 
     def missed(self,duties,t,phase):
         for duty,owners in duties:
@@ -208,7 +209,7 @@ class _Account:
         sid = w.sid
         if t == self.tl.start and self.tl.boundary and not self.log.use(self.tl.boundary,'roster',t,'activation'):
             return
-        if not self.log.use(sid,'roster',t,'activation'):
+        if not self.log.roster(sid,t,'activation'):
             return
         if t == w.begin and w.data['support'] != 'present':
             self.log.loss(t,'activation',sid,w.data['support'])
@@ -259,6 +260,8 @@ class _Account:
                     self.missed(duties,t,'incoming')
                     if self.log.lost:
                         return
+        if w.frozen(t):
+            self.cancel(t,'incoming','switchFreeze')
         if self.order:
             deadline = w.deadline(self.order,t)
             if deadline is not None and t >= deadline:
@@ -278,6 +281,8 @@ class _Account:
                 reasons.insert(0,'stopGap')
             if (self.mark-d['target'])*d['direction'] >= 0:
                 reasons.append('targetGap')
+            if w.frozen(t):
+                reasons.append('switch')
             if reasons:
                 self.close(t,'open',self.mark,reasons,t)
         elif row and self.order:
@@ -302,7 +307,7 @@ class _Account:
                 log.prove_elapsed(fact,t)
             log.discoveries(t)
             if not log.lost:
-                if self.order and t >= tl.windows[self.order['instrumentId']].slot['lastTradeEnd']:
+                if self.order and t >= tl.windows[self.order['instrumentId']].period.trade_end:
                     self.cancel(t,'support','retired')
                 if t in tl.retiring:
                     if self.position and t < tl.end:
@@ -310,6 +315,8 @@ class _Account:
                         if duties:
                             self.mandatory = True
                             self.missed(duties,t,'support')
+                    if self.position and not log.lost and tl.retiring[t].period.freeze is not None:
+                        log.missed_switch(t,self.entry['seriesId'],self.entry['decisionId'])
                     if not log.lost:
                         self.activation['retiredAt'] = t
                     if self.position and not log.lost:

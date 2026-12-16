@@ -57,7 +57,7 @@ def run_jobs(jobs,*,workers=1,limit=MAX_BYTES):
     def receive(key,index,result):
         require(type(result) is dict,'worker result object')
         if type(key) is tuple:
-            require(result.get('schema')=='moex.chain-result.v1' and
+            require(result.get('schema')=='moex.chain-result.v2' and
                     (result.get('inputId'),result.get('bundleId'))==key,'chain result binding')
             identity=key[0]
         else:

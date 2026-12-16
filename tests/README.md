@@ -13,6 +13,14 @@ uses constructed data only. Ordinary tests require no archived announcement
 files. Run authorized raw evidence checks separately when qualifying a
 reconstruction. Retain the six single-series preservation groups below.
 
+The chain execution and preparation modules exercise both expiry and
+previousMainDay with synthetic calendars. Keep all six openings, the H
+deadline and freshness ties, cross-owner closure horizons, warmed origins,
+signed GL costs, resealed replay, compact spawn, collection tags and borrowed
+selectors in scope. Use the approved contained launcher for qualification.
+Run archived paired minute controls separately with explicit scenario costs
+and calendars. Reprepare inputs when source bindings change.
+
 ## Single-series MXI account execution
 
 `test_moex_accounts_positive_support.py` exercises actual v3 Parquet and consistent

@@ -252,7 +252,7 @@ and at the int64 maximum.
 Five-minute and derived signal bars remain observational and keep their original
 columns and release semantics. The dedicated [MOEX accounts](../../tools/pattern_lab/moex_accounts/README.md)
 project positive support into executable ticks and offsets for both single-series
-v4 and chain v1. The guarded `execution_context` accepts an optional `noticeEnd`
+v4 and chain v2. The guarded `execution_context` accepts an optional `noticeEnd`
 for the chain route. It retains releases and subsequent contradictions strictly
 before that clock while bounding candidates and price reads by `end`. Omitting
 it retains the original exclusive `end` cutoff. Reader identity stays bound to

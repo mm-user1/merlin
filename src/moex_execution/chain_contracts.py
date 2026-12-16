@@ -12,10 +12,10 @@ from pathlib import Path
 from . import contracts as c
 from .execution import bucket_kind, frame_at, parts_at
 from .schedule import encounters, normalized, scheduled_runs
-from .chain_finance import financial, fraction, schedule
+from .chain_finance import financial, fraction, schedule, policy_fields
 
-INPUT = 'moex.chain-input.v1'
-RESULT = 'moex.chain-result.v1'
+INPUT = 'moex.chain-input.v2'
+RESULT = 'moex.chain-result.v2'
 SOURCES = tuple('src/moex_execution/chain_'+n+'.py' for n in
                 ('contracts','finance','schedule','execution','validation','records')) + (
     'tools/pattern_lab/moex_accounts/chain.py', 'tools/pattern_lab/configuration_study/codec.py')
@@ -39,11 +39,12 @@ def period(start, end, timeframe, policy):
     c.require(c.integer(timeframe,'timeframe') in (5,60,120,240,1440), 'timeframe')
 
 
-def bounds(slot, start, end, active, warmup):
+def bounds(period, start, end, warmup):
+    active = period.active
     c.integer(warmup, 'warmup')
     c.require(warmup % c.STEP == 0 and warmup <= max(start,active) and
               end-warmup <= c.MAX_ROWS*c.STEP, 'warmup window')
-    last = min(end,slot['lastTradeEnd'])
+    last = min(end,period.trade_end)
     stop = (last+c.STEP-1)//c.STEP*c.STEP
     if warmup >= last or active >= end:
         return None, None
@@ -79,7 +80,7 @@ def release_key(t):
     return t['availableAt'], t['start'], t['tradingDate'], t['end']
 
 
-def prefix(targets, specs, decisions, active, start, last):
+def prefix(targets, specs, decisions, period, start, last):
     """Keep distinct observations once, including ignored origins and first readiness."""
     required = {d['targetId'] for d in decisions}
     indices = {t['id']:i for i,t in enumerate(targets)}
@@ -98,8 +99,9 @@ def prefix(targets, specs, decisions, active, start, last):
                     break
         threshold = max(threshold, indices[first] if first else len(targets))
         readiness.append(dict(spec, observed=n, firstReadyTargetId=first))
+    floor = period.active if period.active >= start else period.origin_floor
     first_active = next((t for i,t in enumerate(targets) if i >= threshold and start < last and
-                         (active < start or t['start'] >= active) and t['availableAt'] < last), None)
+                         t['start'] >= floor and t['availableAt'] < last), None)
     if first_active:
         required.add(first_active['id'])
         latest = max(latest, indices[first_active['id']])
@@ -729,7 +731,7 @@ def _publication(m,issue,known):
 
 def admit(doc):
     c.version(doc, INPUT)
-    c.closed(doc, 'schema family priorSnapshotAt start end timeframeMinutes capital reserve risk slots slices rules expiries amendments selections decisions sources provenance inputId','chain')
+    c.closed(doc, 'schema family start end timeframeMinutes capital reserve risk slots slices rules expiries amendments selections decisions sources provenance inputId '+policy_fields(doc),'chain')
     c.require(doc['sources'] == implementation(), 'chain implementation inventory mismatch')
     start, end = doc['start'], doc['end']
     period(start,end,doc['timeframeMinutes'],{k:doc[k] for k in ('capital','reserve','risk')})
@@ -749,22 +751,23 @@ def admit(doc):
         for refs in (r['cardFinancial']['references'],r['coverageSourceRefs']):
             c.require(refs == sorted(set(refs)), 'canonical reader refs')
     expected = []
-    windows = [(s,a) for s,a,_ in schedule(doc['slots'],doc['priorSnapshotAt']) if s['snapshotAt'] > start]
+    windows = [p for p in schedule(doc) if p.retirement > start]
     c.require(len(windows) == len(c.sequence(doc['slices'],'slices',1024)), 'slice count')
     total = frames = limits = rows = targets = 0
-    for (s,active), m in zip(windows,doc['slices']):
+    for window, m in zip(windows,doc['slices']):
+        s, active = window.slot, window.active
         c.closed(m,'seriesId warmupStart readStart readEnd support rows frames targets readiness restrictions calendarSupportLoss assurance','slice')
         sid = s['seriesId']
         ds = groups.pop(sid, [])
         warm = m['warmupStart']
-        left,right = bounds(s,start,end,active,warm)
+        left,right = bounds(window,start,end,warm)
         c.require(m['seriesId'] == sid and m['support'] in ('present','missingSeries','missingWarmup'), 'slice identity')
         rows += len(c.sequence(m['rows'],'rows'))
         targets += len(c.sequence(m['targets'],'targets'))
         frames += len(c.sequence(m['frames'],'frames',100000))
         c.require(max(rows,targets) <= c.MAX_ROWS and frames <= 100000, 'aggregate market cap')
         specs = features(m['readiness'],warm,False)
-        stop = min(end,s['lastTradeEnd'])
+        stop = min(end,window.trade_end)
         c.require(restrictions(m['restrictions'], max(active,start), stop, end) == m['restrictions'], 'restriction scope')
         limits += len(m['restrictions'])
         if m['support'] == 'missingSeries':
@@ -779,7 +782,7 @@ def admit(doc):
             total += (right-left)//c.STEP
         local = dict(m, decisions=ds)
         loss = m['calendarSupportLoss']
-        a,b = max(start,active), min(end,s['lastTradeEnd'])
+        a,b = max(start,active), min(end,window.trade_end)
         if loss is not None:
             c.closed(loss,'bucket reason knownAt','calendar loss')
             t = c.integer(loss['bucket'],'loss bucket')
@@ -791,6 +794,8 @@ def admit(doc):
                   all(f['knownAt'] > start for f in m['frames'][1:]), 'notice frames')
         c.require(all(a <= r['time'] and r['end'] <= b for r in m['rows']), 'whole price ownership')
         for frame in m['frames']:
+            c.require(all(p['end'] <= window.trade_end for field in ('schedule','segments')
+                          for p in frame[field]), 'calendar beyond trading boundary')
             for part in frame['schedule']:
                 c.require(part['sourceRefs'] == sorted(set(part['sourceRefs'])), 'canonical schedule refs')
             for span in frame['segments']:
@@ -817,7 +822,7 @@ def admit(doc):
                   and right and t['end'] <= right for t in ts), 'target scope/order')
         spans = sorted((p['start'],p['end']) for t in ts for p in t['spans'])
         c.require(all(u[1] <= v[0] for u,v in zip(spans,spans[1:])),'target membership overlap')
-        _retained(m,a,b,s['lastTradeEnd'],spans)
+        _retained(m,a,b,window.trade_end,spans)
         issue = first_gap(m,a,b)
         c.require(bool(issue) == bool(loss), 'calendar witness presence')
         if issue:
@@ -828,7 +833,7 @@ def admit(doc):
             _publication(m,issue,known)
         if m['support'] == 'missingWarmup':
             c.require(not ds and not ts and not specs, 'absent seed')
-        ready, needed, _, _ = prefix(ts,specs,ds,active,start,b)
+        ready, needed, _, _ = prefix(ts,specs,ds,window,start,b)
         c.require(len(needed) == len(ts) and c.bounded_json(ready) == c.bounded_json(m['readiness']), 'readiness projection')
     c.require(total <= c.MAX_ROWS and limits <= 100000, 'aggregate cap')
     c.require(not groups and expected == [r['seriesId'] for r in readers], 'reader/decision binding')

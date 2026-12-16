@@ -1,5 +1,6 @@
 """Exact fixed-RUB primitives and edition-specific financial admission."""
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import date
 from math import gcd
 import re
@@ -119,32 +120,138 @@ def refs(values):
     return sorted(values)
 
 
-def schedule(slots, prior):
-    for slot in slots:
-        yield slot, max(prior or 0, slot['eligibleAt']), prior
-        prior = slot['snapshotAt']
+@dataclass(frozen=True)
+class Period:
+    slot: dict
+    active: int
+    prior: int | None
+    retirement: int
+    trade_end: int
+    freeze: int | None
+    origin_floor: int
+
+
+def schedule(doc, raw_slots=None):
+    """Use physical clocks only for expiry. Raw slots also carry reader instructions."""
+    early = doc['transitionPolicy'] == 'previousMainDay'
+    prior = doc.get('priorSnapshotAt')
+    offset = 0
+    if early and not doc['firstRoster']:
+        prior = doc['pairs'][0]['handoverAt']
+        offset = 1
+    for i,slot in enumerate(raw_slots or doc['slots']):
+        active = max(prior or 0, slot['eligibleAt'])
+        if early:
+            pair = doc['pairs'][i+offset]
+            cut = pair['handoverAt']
+            yield Period(slot,active,prior,cut,cut,pair['freezeAt'],prior or 0)
+        else:
+            cut = slot['snapshotAt']
+            yield Period(slot,active,prior,cut,slot['lastTradeEnd'],None,0)
+        prior = cut
+
+
+def identities(doc):
+    return ([doc['predecessor']] if doc.get('predecessor') else []) + doc['slots'] + (
+        [doc['successor']] if doc.get('successor') else [])
+
+
+def iso(value):
+    try:
+        day = date.fromisoformat(c.text(value,'ISO date'))
+    except ValueError as exc:
+        raise c.AccountError('ISO date') from exc
+    c.require(day.isoformat()==value,'ISO date')
+    return day
+
+
+def policy_fields(doc):
+    c.require(type(doc) is dict and doc.get('transitionPolicy') in ('expiry','previousMainDay'),
+              'transition policy')
+    return 'transitionPolicy '+('priorSnapshotAt' if doc['transitionPolicy']=='expiry'
+                               else 'firstRoster predecessor successor pairs')
+
+
+def transition(doc, start, end, raw):
+    policy = doc['transitionPolicy']
+    if policy == 'expiry':
+        return dict(transitionPolicy=policy,priorSnapshotAt=doc['priorSnapshotAt'])
+    c.require(policy == 'previousMainDay', 'transition policy')
+    members = identities(doc)
+    pairs = c.sequence(doc['pairs'],'transition pairs',1025,1)
+    c.require(len(pairs)==len(members)-1,'exact adjacent pairs')
+    normalized = []
+    previous = None
+    total = 0
+    for i,(old,new,p) in enumerate(zip(members,members[1:],pairs)):
+        fields = 'oldId nextId knownAt firstDate main oldWindow nextOpening'
+        c.closed(p,fields if raw else fields+' freezeAt handoverAt','transition pair')
+        c.require((p['oldId'],p['nextId'])==(old['seriesId'],new['seriesId']), 'transition adjacency')
+        day = iso(p['firstDate'])
+        days = c.sequence(p['main'],'main sessions',10000,1)
+        total += len(days)
+        c.require(total <= 100000 and len(days)==(iso(old['maturity'])-day).days and
+                  max(old['listing'],new['listing']) <= p['firstDate'] and old['maturity'] < new['maturity'],
+                  'transition lifetimes and consecutive dates')
+        for index,flags in enumerate(days):
+            c.sequence(flags,'daily flags',2,2)
+            c.require(all(type(v) is bool for v in flags) and all(flags)==(index==0),'latest common main day')
+        c.require(p['oldWindow'] is True and p['nextOpening'] is True,'scheduled transition eligibility')
+        freeze = c.integer((day-date(1970,1,1)).days*c.DAY+36_000_000,'freeze')
+        cut = c.integer(freeze+6*c.STEP,'handover')
+        known = c.integer(p['knownAt'],'plan assumption')
+        c.require(max(known,old['knownAt'],new['knownAt']) <= min(start,freeze),'late transition assumption')
+        c.require(max(previous or 0,old['eligibleAt']) <= freeze and cut <= old['lastTradeEnd'] and
+                  cut < old['snapshotAt'] and new['eligibleAt'] <= cut < new['lastTradeEnd'],'transition clocks')
+        if i==0 and not doc['firstRoster']:
+            c.require(cut <= start,'prior handover')
+        else:
+            c.require(start < cut and (cut >= end)==(i==len(pairs)-1) and
+                      max(previous or 0,old['eligibleAt']) < end,'trading ownership')
+        if i:
+            # Adjacent proofs may describe the intermediate identity on the same dates.
+            offset = (cut-previous)//c.DAY
+            overlap = pairs[i-1]['main'][offset:]
+            c.require(all(left[1] == right[0] for left,right in zip(overlap,days)),
+                      'contradictory main sessions')
+        if not raw:
+            c.integer(p['freezeAt'],'freeze')
+            c.integer(p['handoverAt'],'handover')
+        normalized.append(dict(p,freezeAt=freeze,handoverAt=cut))
+        previous = cut
+    return dict(transitionPolicy=policy,firstRoster=doc['firstRoster'],predecessor=doc['predecessor'],
+                successor=doc['successor'],pairs=normalized)
 
 
 def roster(doc, start, raw):
     family = doc['family']
     c.require(type(family) is str and family in PROFILES, 'unsupported fixed RUB family')
-    prior = doc['priorSnapshotAt']
-    c.optional_integer(prior, 'prior snapshot')
-    c.require(prior is None or prior < start, 'include predecessor at start')
+    early = doc['transitionPolicy']=='previousMainDay'
+    prior = None
+    c.sequence(doc['slots'], 'roster', 1024, 1)
+    if early:
+        c.require(type(doc['firstRoster']) is bool and doc['firstRoster']==(doc['predecessor'] is None)
+                  and type(doc['successor']) is dict,'roster edges')
+        for edge in (doc['predecessor'],doc['successor']):
+            if edge is not None:
+                c.closed(edge,SLOT+' family','boundary identity')
+                c.require(edge['family']==family,'boundary family')
+    else:
+        prior = doc['priorSnapshotAt']
+        c.optional_integer(prior, 'prior snapshot')
+        c.require(prior is None or prior < start, 'include predecessor at start')
     seen = set()
     eligible = 0
-    for s in c.sequence(doc['slots'], 'roster', 1024, 1):
+    for s in doc['slots']:
         c.closed(s, SLOT+' '+EXTRA if raw else SLOT, 'slot')
+    for s in identities(doc):
         sid = s['seriesId']
         c.sha256(sid, 'series')
         c.require(sid not in seen, 'duplicate dated series')
         seen.add(sid)
         c.require(re.fullmatch('[A-Za-z0-9.-]{1,32}', c.text(s['secId'], 'secId')), 'secId')
         for k in ('listing', 'maturity'):
-            try:
-                c.require(date.fromisoformat(c.text(s[k], k)).isoformat() == s[k], 'ISO date')
-            except ValueError as exc:
-                raise c.AccountError('ISO date') from exc
+            iso(s[k])
         identity = dict(venue='MOEX', engine='futures', market='forts', board='RFUD',
                         **{k:s[k] for k in ('secId', 'listing', 'maturity')})
         c.require(s['listing'] <= s['maturity'] and dated_id(identity) == sid, 'dated identity')
@@ -152,7 +259,7 @@ def roster(doc, start, raw):
         for k in ('eligibleAt', 'lastTradeEnd', 'snapshotAt', 'knownAt', 'multiplier', 'tickValue'):
             c.integer(s[k], k)
         c.require(tuple(s[k] for k in ('tick','multiplier','tickValue')) == PROFILES[family], 'profile units')
-        c.require(s['knownAt'] <= start <= s['snapshotAt'] and
+        c.require(s['knownAt'] <= start and (early or start <= s['snapshotAt']) and
                   eligible <= s['eligibleAt'] <= s['lastTradeEnd'] <= s['snapshotAt'] and
                   max(prior or 0, s['eligibleAt']) < s['snapshotAt'], 'roster timing')
         prior, eligible = s['snapshotAt'], s['eligibleAt']
@@ -213,8 +320,11 @@ def financial(doc, start, end, digests=None):
     """Check original foreign keys and claims before any economic clipping."""
     raw = digests is not None
     roster(doc, start, raw)
-    rank = {s['seriesId']:i for i,s in enumerate(doc['slots'])}
-    slots = {s['seriesId']:s for s in doc['slots']}
+    plan = transition(doc,start,end,raw)
+    early = plan['transitionPolicy']=='previousMainDay'
+    members = identities(doc)
+    rank = {s['seriesId']:i for i,s in enumerate(members)}
+    slots = {s['seriesId']:s for s in members}
     for name in ('rules', 'expiries', 'amendments', 'selections'):
         for item in c.sequence(doc[name], name, 100000):
             c.require(type(item) is dict and c.text(item.get('seriesId'), 'series') in slots, 'foreign series')
@@ -249,20 +359,22 @@ def financial(doc, start, end, digests=None):
         original[sid] = x
         projected[sid] = expiry(x, slots[sid], doc['family'], end)
     keep, retained, due = [], [], {}
-    for s, active, prior in schedule(doc['slots'], doc['priorSnapshotAt']):
-        sid, snapshot = s['seriesId'], s['snapshotAt']
+    for period in schedule(plan,doc['slots']):
+        s, active, snapshot = period.slot, period.active, period.retirement
+        sid = s['seriesId']
         keep.append({**{k:s[k] for k in SLOT.split()}, 'refs':refs(s['refs'])})
-        if start < snapshot <= end:
+        if not early and start < snapshot <= end:
             c.require(sid in projected, 'missing expiry record')
             due[sid] = projected[sid]
         if snapshot > start and active < end:
             first = max(active, start)
             retained.extend([r for r in by_series[sid] if r['effectiveAt'] <= first][-1:])
             retained.extend(r for r in by_series[sid] if first < r['effectiveAt'] <= snapshot and
-                            (r['effectiveAt'] < end or snapshot == end))
+                            (r['effectiveAt'] < min(end,snapshot) if early else
+                             r['effectiveAt'] < end or snapshot == end))
         if snapshot >= end:
             break
-    ids = {s['seriesId'] for s in keep}
+    ids = set(slots) if early else {s['seriesId'] for s in keep}
     rule_ids = {r['id'] for r in retained}
     notices, seen = [], set()
     for a in doc['amendments']:
@@ -298,7 +410,7 @@ def financial(doc, start, end, digests=None):
         return {k for s in group for k in s['refs']} | {
             k for x in expiries for k in x['priceRefs']+x['completionRefs']}
     c.require(referenced(slots.values(), original.values()) <= selections.keys(), 'missing selection')
-    used = referenced(keep, due.values())
+    used = referenced(members if early else keep, due.values())
     notices.sort(key=lambda a:(a['discoveredAt'], rank[a['seriesId']], a['kind'], a['ruleId'] or '', a['affectedAt']))
-    return dict(slots=keep, rules=retained, expiries=list(due.values()), amendments=notices,
+    return dict(**plan, slots=keep, rules=retained, expiries=list(due.values()), amendments=notices,
                 selections=sorted((selections[k] for k in used), key=lambda x:(rank[x['seriesId']], x['id'])))

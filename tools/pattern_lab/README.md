@@ -4,7 +4,11 @@ Single-series MXI research accounts and fixed-RUB contract chains for MXI,
 CR, Si and scenario-only quarterly GL share a dedicated
 [MOEX account API](moex_accounts/README.md): guarded causal preparation, explicit
 tick/kopeck scenarios, independent ledger validation and the existing direct/spawn
-worker path. This does not add MOEX Configuration Study/Strategy Screen reports
+worker path. Chain v2 accepts expiry settlement and an explicit account-wide
+[previousMainDay plan](moex_accounts/README.md#choose-the-transition-policy).
+Entries freeze at 13:00 Moscow and the flat handover is at 13:30. The caller
+supplies the calendar and adjacent identities. A missed exit stops the account.
+Reprepare chains and single-series jobs whose source hashes changed. This does not add MOEX Configuration Study/Strategy Screen reports
 or change the crypto account policy. The API guide includes a bounded synthetic
 offline example, supported-prefix stopping and financial/calendar conventions.
 The account v4 contract retains declared released-origin dependencies, causal

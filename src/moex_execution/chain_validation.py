@@ -22,12 +22,14 @@ def _quantity(doc, saved, rule, d, cash):
 
 
 def _suppression(w,t,d,held,failed,blocked,closed,reopen,release,start):
-    if t >= w.slot['lastTradeEnd']:
+    if t >= w.period.trade_end:
         return 'retired'
+    if w.frozen(t):
+        return 'switchFreeze'
     if t < w.active:
         return 'inactiveSeries'
     i = w.index[d['targetId']]
-    if w.active >= start and min(w.targets[i]['start'],d['originalRelease']) < w.active:
+    if (w.active >= start or w.period.origin_floor) and min(w.targets[i]['start'],d['originalRelease']) < w.active:
         return 'preActivation'
     if i < w.ready:
         return 'notReady'
@@ -108,7 +110,7 @@ def _fold(doc,result):
         for duty,participants in breaks:
             key = calendar.duty_id(t,duty)
             if key not in incurred:
-                if not all(log.use(key,'roster',t,phase) for key in participants):
+                if not all(log.roster(key,t,phase) for key in participants):
                     return
                 incurred.add(key)
                 duty = log.published_duty(duty,t,phase)
@@ -151,7 +153,7 @@ def _fold(doc,result):
             log.prove_elapsed(fact,t)
         log.discoveries(t)
         if not log.lost:
-            if intent and calendar.windows[intent['instrumentId']].slot['lastTradeEnd'] <= t:
+            if intent and calendar.windows[intent['instrumentId']].period.trade_end <= t:
                 cancel('support','retired')
             retiring = calendar.retiring.get(t)
             if retiring and held and t < calendar.end:
@@ -159,6 +161,8 @@ def _fold(doc,result):
                 if pending:
                     forced = True
                     misses(pending,'support')
+            if retiring and held and not log.lost and doc['transitionPolicy']=='previousMainDay':
+                log.missed_switch(t,retiring.sid,held['id'])
             if retiring and not log.lost:
                 opened[retiring.sid]['retiredAt'] = t
                 if held:
@@ -222,7 +226,7 @@ def _fold(doc,result):
             log.loss(t,'activation',None,'rosterGap')
             continue
         sid = w.sid
-        if not log.use(sid,'roster',t,'activation'):
+        if not log.roster(sid,t,'activation'):
             continue
         if w.begin <= t and w.data['support'] != 'present':
             log.loss(t,'activation',sid,w.data['support'])
@@ -245,7 +249,7 @@ def _fold(doc,result):
             if w.first is not None and t >= w.first:
                 current['firstReadyAt'] = w.first
         breaks,edge = calendar.geometry(t)
-        if breaks and not all(log.use(key,'roster',t,'incoming') for key in breaks[0][1]):
+        if breaks and not all(log.roster(key,t,'incoming') for key in breaks[0][1]):
             continue
         if log.lost:
             continue
@@ -272,6 +276,8 @@ def _fold(doc,result):
             due = w.deadline(intent,t)
             if log.failed or breaks:
                 cancel('incoming','economicFailure' if log.failed else 'longBreakEmbargo')
+            elif w.frozen(t):
+                cancel('incoming','switchFreeze')
             elif due is not None and due <= t:
                 log.decision(intent,t,'incoming','expired','emptyFirstBlock')
                 intent = None
@@ -311,6 +317,8 @@ def _fold(doc,result):
             else:
                 stop,target = price >= held['stop'], price <= held['target']
             why = ['stopGap']*stop + why + ['targetGap']*target
+            if w.frozen(t):
+                why.append('switch')
             if why:
                 offset('open',price,why)
         elif intent:
