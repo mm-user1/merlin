@@ -142,11 +142,18 @@ def _project(session, slot, active, start, end, timeframe, ds, price):
     issue = chain.first_gap(m,a,b)
     if issue:
         m['calendarSupportLoss'] = _loss_witness(raw,*issue)
+    # Separate acquisition ranges may share a calendar. Only the chain projects a set.
+    refs = sorted(set(assurance['sourceRefs']))
+    card_financial = deepcopy(raw['card']['financial'])
+    references = card_financial['references']
+    c.require(len(references) == len(set(references)), 'duplicate reader reference')
+    references.sort()
+    if len(refs) != len(assurance['sourceRefs']):
+        c.require(assurance['kind'] == 'providerRelativeReconstructed' and
+                  any(meta.COLLECTION_BINDING.fullmatch(p) for p in session.manifest['provenance']),
+                  'duplicate reader reference')
     reader = dict(seriesId=sid, readerIdentity=raw['readerIdentity'],
-                  cardFinancial=deepcopy(raw['card']['financial']), coverageSourceRefs=sorted(assurance['sourceRefs']))
-    for values in (reader['cardFinancial']['references'],reader['coverageSourceRefs']):
-        c.require(len(values) == len(set(values)), 'duplicate reader reference')
-        values.sort()
+                  cardFinancial=card_financial, coverageSourceRefs=refs)
     return m, reader
 
 
@@ -188,11 +195,14 @@ def prepare_chain(root, *, start, end, timeframeMinutes, policy, bundle, decisio
     with data.read_session(root) as session:
         readers = []
         cards = {entry['instrumentId']:entry['card'] for entry in session.manifest['instruments']}
+        for slot in doc['slots']:
+            card = cards.get(slot['seriesId'])
+            c.require(card is None or card['family'] == family, 'mismatched dated card family')
         remaining = c.MAX_BYTES-len(c.bounded_json(doc))
         for s,active in windows:
             sid = s['seriesId']
             if s['support'] != 'missingSeries':
-                c.require(sid in cards and cards[sid]['family'] == family, 'missing or mismatched dated card')
+                c.require(sid in cards, 'missing dated card')
             m, reader = _project(session,s,active,start,end,timeframeMinutes,groups[sid],price)
             remaining -= len(c.bounded_json(m,remaining))
             doc['slices'].append(m)

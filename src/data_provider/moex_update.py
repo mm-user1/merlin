@@ -390,7 +390,7 @@ def state_binding(manifest):
     refs=[r for r in manifest['provenance'] if r.startswith('moex.collection.')]
     meta.require(len(refs)==1,'exactly one collector binding required','unmanaged_moex')
     meta.require(refs[0].split(':')[0]==STATE_SCHEMA,'unsupported managed collection format; preserve this archive and create a new v2 managed pack','unsupported_format')
-    match=re.fullmatch(r'moex\.collection\.v3:([1-9][0-9]*):([0-9a-f]{64})',refs[0])
+    match=meta.COLLECTION_BINDING.fullmatch(refs[0])
     meta.require(match is not None,'noncanonical collector binding')
     return dict(bytes=int(match[1]),sha256=match[2])
 

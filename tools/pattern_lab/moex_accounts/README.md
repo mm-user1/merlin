@@ -122,6 +122,7 @@ financial bundle and evidence outside the managed pack.
 | MXI | 0.05 | 10 | 50 | MMU6 2257.93 | 16:22:42 | 19:00 |
 | CR | 0.001 | 1,000 | 100 | CRU6 12.5876 | 13:05:29 | 14:00 |
 | Si | 1 | 1 | 100 | SiU6 84509 | 18:32:55 | 19:00 |
+| GL | 0.1 | 1 | 10 | scenario only | supplied | supplied |
 
 Only those three dated observations support reconstructed slots. The
 sep2026-v1 selections bind exact card, RFUD SETTLEPRICE history and the
@@ -135,6 +136,20 @@ upper bound under normal uninterrupted processing. Neither assumption
 establishes actual client receipt. The grids, eligibility, constructed
 trades, successors, charges and margins do not certify historical execution.
 March 2023 observations are arithmetic controls only. BR and FX are excluded.
+
+GL is a dated quarterly one-gram RUB scenario. Supply its clocks and final
+token explicitly. Keep authority at scenario and selection references empty.
+Positive-volume v3 float64 OHLC and decision prices must scale exactly to
+0.1 RUB ticks. Earlier raw decimal precision is lost at normalization.
+Each final token must yield positive whole kopecks per contract at ×100,
+even for multiple contracts. Daily prices confer no settlement authority.
+
+Guarded preparation checks every retained slot against any matching pack
+card, including absent-series declarations and retirement at account start.
+Managed acquisition ranges may share a calendar. The chain stores distinct,
+sorted coverage IDs while the provider retains every reference in order.
+Restored inputs validate their own roster and references. Authenticate
+provenance separately and prepare again when implementation hashes change.
 
 ### Required history in a chain
 

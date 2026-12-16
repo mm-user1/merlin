@@ -1552,3 +1552,181 @@ def test_k5b_masked_start(tmp_path,mode,index):
     assert all(w['reason']!='missingWarmup' for w in p.run(tmp_path)['unavailable'])
     possible = mode in ('priorMask','lone','clipCut') or mode=='clip' and index==1
     _change_origin(prepared,index,loss['knownAt'],_SUPPORT if loss['reason']==_DEFINITION else _DEFINITION,possible)
+
+
+def gold_case(n=1,family='GL'):
+    from data_provider.moex_manifest import dated_id, UNITS
+    p = Case(n)
+    p.bundle['family'] = family
+    for i,item in enumerate(p.items):
+        card = item['card']
+        sec = 'GL'+card['secId'][2:]
+        card.update(family=family,secId=sec)
+        card['units']['price'] = UNITS[family]
+        sid = dated_id(card)
+        p.slots[i].update(secId=sec,seriesId=sid)
+        if family == 'GL':
+            p.slots[i].update(tick='0.1',tickValue=10)
+        p.rules[i]['seriesId'] = p.x[i]['seriesId'] = p.ds[i]['instrumentId'] = sid
+    return p
+
+
+@pytest.mark.parametrize('support',['present','missingSeries'])
+def test_b1_rekeyed_gl_month_on_raw_and_restored_roster(tmp_path,support):
+    import json
+    from data_provider.moex_manifest import dated_id
+    from moex_execution import PreparedChain
+    from moex_execution.contracts import bounded_json,digest,economic
+    p = gold_case(2)
+    p.slots[0]['support'] = support
+    if support == 'missingSeries':
+        p.items.pop(0)
+        p.ds.pop(0)
+        assert p.run(tmp_path)['unavailable'][0]['reason'] == support
+    doc = p.prepare(tmp_path).document()
+    wrong = dated_id(dict(p.items[-1]['card'],secId='GLZ0',maturity=p.slots[0]['maturity']))
+    old = p.slots[0]['seriesId']
+    for bundle in (p.request,doc):
+        raw = bounded_json(bundle).replace(old.encode(),wrong.encode()).replace(b'GLH0',b'GLZ0')
+        updated = json.loads(raw)
+        if bundle is p.request:
+            p.request = updated
+            with pytest.raises(AccountError,match='GL maturity'):
+                p.prepare(tmp_path)
+        else:
+            updated['inputId'] = digest(economic(updated))
+            with pytest.raises(AccountError,match='GL maturity'):
+                PreparedChain(bounded_json(updated))
+
+
+@pytest.mark.parametrize('family,other',[('GL','Si'),('Si','GL')])
+@pytest.mark.parametrize('mode',['boundary','present','missingSeries','missingWarmup'])
+def test_b5_retained_card_family_under_guard(tmp_path,family,other,mode):
+    p = gold_case(2,family)
+    p.ds.clear()
+    if mode == 'boundary':
+        p.request['start'] = T+2*S
+    else:
+        p.slots[0]['support'] = mode
+    p.items[0]['card'] = gold_case(1,other).items[0]['card']
+    with pytest.raises(AccountError,match='mismatched dated card family'):
+        p.prepare(tmp_path)
+    p.items[0]['card'] = gold_case(1,family).items[0]['card']
+    result = p.run(tmp_path/'same')
+    if mode.startswith('missing'):
+        assert result['unavailable'][0]['reason'] == mode
+    if mode in ('boundary','missingSeries'):
+        p.items.pop(0)
+        absent = p.prepare(tmp_path/'absent').document()
+        assert len(absent['provenance']['readers']) == 1
+
+
+@pytest.mark.parametrize('financial',[False,True])
+def test_b5_synthetic_duplicates_refused(tmp_path,financial):
+    p = gold_case()
+    if financial:
+        p.items[0]['card']['financial'].update(availability='referenceOnly',references=['x','x'])
+    else:
+        p.items[0]['context']['assurance']['sourceRefs'] *= 2
+    with pytest.raises(AccountError,match='duplicate reader reference'):
+        p.prepare(tmp_path)
+
+
+def test_b5_gl_scenario_authority(tmp_path):
+    from hashlib import sha256
+    p = gold_case()
+    p.request['evidence'] = {sha256(b'inert').hexdigest():b'inert'}
+    for part,change in [(p.slots[0],dict(authority='reconstructed')), (p.slots[0],dict(refs=['MMU6/card'])),
+                        (p.x[0],dict(priceAuthority='sourceBacked')), (p.x[0],dict(completionAuthority='reconstructed')),
+                        (p.x[0],dict(priceRefs=['MMU6/notice'])),
+                        (p.bundle,dict(selections=[dict(id='MMU6/card',seriesId=p.slots[0]['seriesId'])]))]:
+        original = {k:part[k] for k in change}
+        part.update(change)
+        with pytest.raises(AccountError):
+            p.prepare(tmp_path)
+        part.update(original)
+    p.notice('price',T+2*S,T+2*S)
+    assert p.run(tmp_path)['unavailable'][0]['reason'] == 'contraryNotice'
+
+
+@pytest.mark.parametrize('direction,q,entry,final,gross,cash',[
+    (1,2,'6427.50','6426.76',-148,19838),(-1,3,'11669.30','11671.68',-714,29265)])
+def test_b4_whole_size_fees_and_exact_expiry(tmp_path,direction,q,entry,final,gross,cash):
+    p = gold_case()
+    price = float(entry)
+    p.bar(1,price,price,price,price)
+    p.policy['capital'] = q*10003
+    rule = p.rules[0]
+    rule.update(longInitial=10000,shortInitial=10000)
+    rule['entry']['fixed'],rule['expiry']['fixed'] = 3,7
+    p.ds[0].update(direction=direction,bandLow=entry,bandHigh=entry,
+                   stop=str(price-direction*10),target=str(price+direction*10))
+    p.x[0]['finalToken'] = final
+    result = p.run(tmp_path)
+    trade, = result['trades']
+    assert (trade['quantity'],trade['gross'],trade['fees']) == (q,gross,10*q)
+    assert result['finalEquity'] == cash and result['states'][-1]['initialReserved'] == 0
+    p.policy['capital'] -= 1
+    assert p.run(tmp_path)['trades'][0]['quantity'] == q-1
+    p.policy['capital'] = 100030
+    p.x[0]['finalToken'] = '11671.681'
+    with pytest.raises(AccountError,match='fractional per-contract kopeck'):
+        p.prepare(tmp_path)
+    p.x[0]['finalToken'] = final
+    p.ds[0]['target'] = '11671.68'
+    with pytest.raises(AccountError,match='not exactly on grid'):
+        p.prepare(tmp_path)
+
+
+@pytest.mark.parametrize('direction',[1,-1])
+def test_b4_ordinary_one_tick(tmp_path,direction):
+    p = gold_case()
+    p.policy['capital'] = 16000
+    goal = 100+direction*0.1
+    p.ds[0].update(direction=direction,stop=str(100-direction),target=str(goal))
+    p.bar(1,100,max(100,goal),min(100,goal),100)
+    result = p.run(tmp_path)
+    assert not result['claims'] and result['trades'][0]['gross'] == 20
+    assert result['finalEquity'] == 16020
+
+
+def test_b4_gl_claim_retains_collateral_until_completion(tmp_path):
+    p = gold_case(2)
+    p.ds.pop()
+    p.x[0].update(finalToken='102.38',completionAt=T+4*S)
+    p.rules[0]['entry']['fixed'],p.rules[0]['expiry']['fixed'] = 3,7
+    result = p.run(tmp_path)
+    held,paid = result['states'][-2:]
+    assert (held['phase'],held['initialReserved'],held['balance']) == ('snapshot',8000,9990)
+    assert (paid['phase'],paid['initialReserved'],result['finalEquity']) == ('settlement',0,10228)
+    assert len(result['trades']) == 1 and result['trades'][0]['recognizedAt'] == T+4*S
+    p.x[0]['completionAt'] += 1
+    unresolved = p.run(tmp_path)
+    assert unresolved['finalEquity'] is None and not unresolved['trades']
+    assert unresolved['states'][-1]['initialReserved'] == 8000
+
+
+def test_b5_gl_successor_warmup_and_independent_replay(tmp_path,monkeypatch):
+    from moex_execution import chain_execution,validate_chain
+    from tools.pattern_lab.configuration_study.codec import encode,decode
+    from tools.pattern_lab.moex_accounts import ChainAccountJob,run_jobs
+
+    p = gold_case(2)
+    p.slots[1]['readiness'] = [dict(feature='seed',seedAt=T,lookback=2)]
+    p.ds.append(dict(p.ds[1],id='older',targetId=f'{T+S}:{T+2*S}',
+                     originalRelease=T+2*S,emittedAt=T+2*S+1))
+    prepared = p.prepare(tmp_path)
+    job = ChainAccountJob(prepared)
+    direct, = run_jobs([job])
+    assert run_jobs([job,job],workers=2) == [direct,direct]
+    assert [d['reason'] for d in direct['dispositions']] == ['filled','preActivation','filled']
+    assert direct['finalEquity'] == 11000
+    restored = decode(*encode(direct))
+    with monkeypatch.context() as patch:
+        patch.setattr(chain_execution._Account,'run',lambda *a: pytest.fail('redispatched'))
+        assert restored == direct and validate_chain(prepared,restored)
+    incoming = p.items[1]
+    incoming['rows'].pop(0)
+    incoming['context']['coverage'][0]['start'] += S
+    lost = p.run(tmp_path/'gap')
+    assert lost['unavailable'][0]['reason'] == 'missingWarmup' and lost['finalEquity'] is None

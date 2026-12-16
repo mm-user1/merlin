@@ -1,7 +1,7 @@
 # Pattern Lab research guide
 
 Single-series MXI research accounts and fixed-RUB contract chains for MXI,
-CR and Si share a dedicated
+CR, Si and scenario-only quarterly GL share a dedicated
 [MOEX account API](moex_accounts/README.md): guarded causal preparation, explicit
 tick/kopeck scenarios, independent ledger validation and the existing direct/spawn
 worker path. This does not add MOEX Configuration Study/Strategy Screen reports

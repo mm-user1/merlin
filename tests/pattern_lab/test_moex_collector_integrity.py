@@ -907,3 +907,374 @@ def test_completion_numeric_boundary_recovery_preserves_ownership(tmp_path,name,
     assert len(list(root.glob('.moex-success-*')))==len(receipts)+1
     if not valid or token is None:assert authoritative(root)!=before and not result['noOp']
     else:assert authoritative(root)==before and result['noOp']
+
+
+def gl_transport(rows, *, family='GL', cap=T+H, unit='В RUB за 1 грамм'):
+    venue = Transport(rows, family=family, secId='GLH0')
+    venue.borders = (T, cap+H-1000)
+
+    def describe(path, query, doc):
+        if family == 'GL' and 'description' in doc:
+            terms = dict(TYPE='futures', GROUP='futures_forts', EXECTYPE='Расчетный',
+                         LOTSIZE='1', UNIT=unit, FACEUNIT='RUB')
+            doc['description']['data'].extend([k,v] for k,v in terms.items())
+            doc['boards']['columns'].append('decimals')
+            doc['boards']['data'][0].append(1)
+        return doc
+
+    venue.transform = describe
+    return venue
+
+
+def test_b1_quarterly_card_and_abbreviated_unit(tmp_path):
+    from data_provider.moex_iss import parse_json
+    venue = gl_transport([])
+    venue.card.update(secId='GLU6', listing='2025-09-10', maturity='2026-09-17')
+    candidate = {k:venue.card[k] for k in ('family','secId','listing','maturity')}
+    doc = parse_json(b''.join(venue('https://example.invalid/iss/securities/GLU6.json',1,1).chunks))
+    validate = collect.validate_card_response
+    desc = dict(doc['description']['data'])
+    board = doc['boards']['data'][0]
+    board[doc['boards']['columns'].index('history_till')] = '2026-01-01'
+
+    def card(fields, selected=candidate):
+        doc['description']['data'] = [list(pair) for pair in fields.items()]
+        return validate(doc, selected)
+
+    good = card(desc)
+    short = dict(desc, UNIT='RUB')
+    assert card(short) == good
+    for unit in ('В рублях за 1 грамм','В RUB за 1 грамм'):
+        full = dict(desc, UNIT=unit)
+        del full['FACEUNIT']
+        assert card(full) == good
+    del short['FACEUNIT']
+    with pytest.raises(DataError):
+        card(short)
+    for k,bad in [('UNIT','RUB/g'), ('FACEUNIT',None), ('FACEUNIT','USD'), ('LOTSIZE',1),
+                  ('LOTSIZE','10'), ('EXECTYPE','other'), ('TYPE','other'), ('GROUP','other'),
+                  ('ASSETCODE','GOLD'), ('LSTDELDATE','2026-09-18')]:
+        with pytest.raises(DataError):
+            card(dict(desc, **{k:bad}))
+    for decimals in (True, 1.0, 2, None):
+        board[-1] = decimals
+        with pytest.raises(DataError):
+            card(desc)
+    board[-1] = 1
+    doc['boards']['data'].append(board)
+    with pytest.raises(DataError):
+        card(desc)
+    doc['boards']['data'].pop()
+    later = dict(candidate, listing='2035-09-10', maturity='2036-09-17')
+    board[doc['boards']['columns'].index('listed_from')] = later['listing']
+    fields = dict(desc, LSTDELDATE=later['maturity'])
+    assert meta.validate_card(card(fields,later)) != meta.validate_card(good)
+    with pytest.raises(DataError, match='GL price unit'):
+        card(dict(fields,UNIT='RUB'),later)
+    with pytest.raises(DataError, match='units'):
+        meta.validate_card(dict(good,units=dict(price='RUB',volume='contracts')))
+    for sec in ('GLU5','GLM6','GOLD','GLD','GLDRUBF','GLU6.GLZ6','glU6'):
+        with pytest.raises(DataError, match='GL maturity'):
+            meta.validate_card(dict(good,secId=sec))
+
+    req = request(tmp_path, family='GL', secId='GLM0')
+    with pytest.raises(DataError, match='GL maturity'):
+        collect.request_file(req,tmp_path/'out')
+    config = read(req)
+    entry = config['instruments'][0]
+    entry.update(candidate)
+    config['instruments'].append({**entry,**later})
+    req.write_bytes(meta.canonical(config))
+    with pytest.raises(DataError, match='duplicate RFUD'):
+        collect.request_file(req,tmp_path/'out')
+
+
+def test_b3_half_open_border_limits():
+    from data_provider.moex_iss import civil
+
+    def bounds(start, end, count=1):
+        return collect.borders_response(dict(borders=dict(columns=['begin','end','interval'],
+            data=[['2026-12-16 '+start,'2026-12-16 '+end,1]]*count)))
+
+    assert bounds('13:59:00','14:59:59')[1] == civil('2026-12-16 14:00:00')
+    assert bounds('23:59:00','23:59:00')[1] == civil('2026-12-17 00:00:00')
+    assert bounds('00:00:00','00:59:59') is None
+    assert bounds('14:01:00','14:59:59') is None
+    for count in (0,2):
+        assert bounds('13:55:00','14:59:59',count) is None
+    for begin,end in [('14:00:01','14:59:59'),('15:00:00','14:59:59'),('14:00:00','14:58:59'),
+                      ('13:59:00','14:59:58'),('13:00:00','24:59:59')]:
+        with pytest.raises(DataError) as err:
+            bounds(begin,end)
+        assert err.value.error_code == 'source_error'
+
+
+@pytest.mark.parametrize('before,after',[('GL','Si'),('Si','GL')])
+def test_b2_update_pins_family_before_transport(tmp_path,before,after):
+    root = tmp_path/'pack'
+    req = request(tmp_path/'in', family=before, secId='GLH0', end=T+STEP)
+    config = read(req)
+    member = config['instruments'][0]
+    sibling = dict(member, family='Si', secId='SiH0')
+    config['instruments'].append(sibling)
+    req.write_bytes(meta.canonical(config))
+    venue = gl_transport([minute(T)], family=before)
+    other = Transport([minute(T)])
+    def send(url,*args):
+        return (venue if 'GLH0' in url else other)(url,*args)
+    collect.collect(req,root,transport=send,clock=Clock())
+    saved = authoritative(root)
+    assert collect.update(req,root,transport=send,clock=Clock())['noOp']
+    venue = gl_transport([minute(T)], family=after)
+    other.calls.clear()
+    member['family'] = after
+    for end in (member['end'],'2020-01-01T00:10:00Z'):
+        sibling['end'] = end
+        req.write_bytes(meta.canonical(config))
+        with pytest.raises(DataError,match='cannot change managed family'):
+            collect.update(req,root,transport=send,clock=Clock())
+        assert not venue.calls and not other.calls and not managed.pending(root)
+        assert authoritative(root) == saved
+
+
+def test_b2_b3_gl_catalogue_and_retained_hour_cap(tmp_path):
+    root = tmp_path/'pack'
+    a = T+H
+    req = request(tmp_path/'in',family='GL',secId='GLH0',start=a-STEP,end=a+STEP,daily=True)
+    config = read(req)
+    candidate = {k:config['instruments'][0][k] for k in ('family','secId','listing','maturity')}
+    cat = tmp_path/'catalogue.json'
+    cat.write_bytes(meta.canonical(dict(schema='moex.catalogue-request.v1',transport=config['transport'],
+                                        limits=config['limits'],candidates=[candidate])))
+    rows = [minute(a-120000),minute(a+60000)]
+    venue = gl_transport(rows)
+    item, = collect.catalogue(cat,tmp_path/'catalogue',transport=venue,clock=Clock())['candidates']
+    assert item['status'] == 'supported' and tuple(item['borders']) == (T,a)
+    assert collect.collect(req,root,transport=venue,clock=Clock())['references'] == 'complete'
+    first, = read(root/managed.STATE)['instruments']
+    day, = first['dailyRows'].values()
+    assert (day['ASSETCODE'],day['CLOSE'],day['SETTLEPRICE']) == ('GL',75290,75300)
+    assert [c['reason'] for c in first['coverage']] == ['providerRelativeSparse','unsupportedMinuteBorders']
+    assert first['coverage'][1]['state'] == 'unknown' and first['prefixes'][str(a)][0][0] == a+60000
+    saved = authoritative(root)
+    assert collect.update(req,root,transport=venue,clock=Clock())['noOp']
+    assert authoritative(root) == saved
+
+    better = gl_transport(rows+[minute(a+180000)],cap=a+H)
+    assert collect.update(req,root,transport=better,clock=Clock())['coverage'] == 'complete'
+    assert managed.verify(root)['integrity'] == 'verified'
+    latest, = read(root/managed.STATE)['instruments']
+    assert latest['rows'] == 2 and not latest['prefixes']
+    old,new = latest['acquisitions']
+    records,bodies = managed.read_evidence(root/managed.EVIDENCE)
+    for ac in (old,new):
+        sources = [records[i] for i in ac['sources'] if records[i]['role'] in ('card','borders')]
+        if ac == old:
+            assert [r['body'] for r in sources] == [r['sha256'] for r in item['receipts']]
+        raw = bodies[sources[1]['body']]
+        assert hashlib.sha256(raw).hexdigest() == sources[1]['receipt']['sha256']
+        assert json.loads(raw)['borders']['data'][0][1].endswith('04:59:59' if ac == old else '05:59:59')
+    saved = authoritative(root)
+    with pytest.raises(DataError) as err:
+        collect.update(req,root,transport=gl_transport(better.rows),clock=Clock())
+    assert err.value.error_code == 'source_conflict' and authoritative(root) == saved
+    managed.abort(root)
+    assert managed.verify(root)['coverage'] == 'complete'
+
+
+def test_b2_gl_rejects_foreign_daily_asset(tmp_path):
+    req = request(tmp_path/'in',family='GL',secId='GLH0',daily=True)
+    venue = gl_transport([minute(T)])
+    describe = venue.transform
+    def foreign(path,query,doc):
+        if 'history' in doc and doc['history']['data']:
+            doc['history']['data'][0][doc['history']['columns'].index('ASSETCODE')] = 'GOLD'
+        return describe(path,query,doc)
+    venue.transform = foreign
+    with pytest.raises(DataError,match='history identity'):
+        collect.collect(req,tmp_path/'pack',transport=venue,clock=Clock())
+    assert not (tmp_path/'pack/manifest.json').exists()
+
+
+@pytest.mark.parametrize('delta,state', [(-1,'partialTail'),(0,'covered')])
+def test_b3_delayed_print_at_frozen_maturity(tmp_path,delta,state):
+    root = tmp_path/'pack'
+    a = T+H
+    req = request(tmp_path/'in',start=a-STEP,end=a)
+    venue = Transport([])
+    venue.borders = (T,a+H-1000)
+    now = a+120000+delta
+    collect.collect(req,root,transport=venue,clock=Clock(now))
+    first, = read(root/managed.STATE)['instruments']
+    assert first['acquisitions'][0]['frozenNow'] == now
+    assert first['coverage'][0]['state'] == state and first['rows'] == 0
+    assert managed.verify(root)['integrity'] == 'verified'
+    venue.rows.append(minute(a-120000))
+    if delta:
+        assert collect.update(req,root,transport=venue,clock=Clock())['coverage'] == 'complete'
+        assert read(root/managed.STATE)['instruments'][0]['rows'] == 1
+    else:
+        saved = authoritative(root)
+        with pytest.raises(DataError) as err:
+            collect.update(req,root,transport=venue,clock=Clock())
+        assert err.value.error_code == 'source_conflict' and authoritative(root) == saved
+        managed.abort(root)
+    assert managed.verify(root)['coverage'] == 'complete'
+
+
+@pytest.mark.parametrize('old,new,reason', [
+    (b'"LOTSIZE","1"', b'"LOTSIZE","2"', 'GL contract terms'),
+    (b'"FACEUNIT","RUB"', b'"FACEUNIT","USD"', 'GL price unit')])
+def test_b2_historical_card_rechecked_after_outer_reseal(tmp_path,old,new,reason):
+    import base64
+
+    root = tmp_path/'pack'
+    for action,length,unit in [(collect.collect,1,'В RUB за 1 грамм'),(collect.update,2,'В рублях за 1 грамм')]:
+        req = request(tmp_path/'in',family='GL',secId='GLH0',end=T+length*STEP)
+        action(req,root,transport=gl_transport([minute(T)],unit=unit),clock=Clock())
+    assert managed.verify(root)['integrity'] == 'verified'
+    state = read(root/managed.STATE)
+    first,last = state['instruments'][0]['acquisitions']
+    records,bodies = managed.read_evidence(root/managed.EVIDENCE)
+    card,later = [next(records[i] for i in a['sources'] if records[i]['role']=='card') for a in (first,last)]
+    before = card['body']
+    assert later['body'] != before and old in bodies[later['body']]
+    altered = bodies[before].replace(old,new)
+    after = hashlib.sha256(altered).hexdigest()
+    assert before != after
+
+    def change(lines):
+        for row in lines:
+            if row.get('sha256') == before:
+                row['sha256'] = after
+                if row['type'] == 'chunk':
+                    row['data'] = base64.b64encode(altered).decode()
+            if row.get('id') == card['id']:
+                row['body'] = row['receipt']['sha256'] = after
+
+    attempts = state['operations'][first['operation']]['attempts']
+    next(r for r in attempts if r['attempt']==card['receipt']['attempt'])['sha256'] = after
+    reseal(root,state)
+    reseal_evidence(root,change)
+    data.inspect_pack(root,verify=True)
+    with pytest.raises(DataError,match=reason):
+        managed.verify(root)
+
+
+@pytest.mark.parametrize('family',['Si','GL'])
+def test_b2_b5_shared_calendar_after_two_sided_extension(tmp_path,family):
+    from ._moex_chain import Case, prepare_chain, execute_chain, validate_chain
+    from moex_execution import PreparedChain, AccountError
+
+    root = tmp_path/'pack'
+    p = Case()
+    p.ds[0].update(bandLow='10',bandHigh='10',stop='5',target='15')
+    p.x[0]['finalToken'] = '11'
+    sec = family+'H0'
+    if family == 'GL':
+        sid = meta.dated_id(source(family=family,secId=sec)['card'])
+        p.bundle['family'] = family
+        p.slots[0].update(seriesId=sid,secId=sec,tick='0.1',tickValue=10)
+        p.rules[0]['seriesId'] = p.x[0]['seriesId'] = p.ds[0]['instrumentId'] = sid
+    end = T+15*collect.DAY
+    rows = [minute(T,0),minute(T+120000),minute(T+STEP)]
+    venue = gl_transport(rows,cap=end+H) if family=='GL' else feed(rows,end+H)
+    for action,pad in [(collect.collect,0),(collect.update,STEP)]:
+        req = request(tmp_path/'in',family=family,secId=sec,start=T-pad,end=end+pad)
+        action(req,root,transport=venue,clock=Clock(end+H))
+        assert managed.verify(root)['integrity'] == 'verified'
+        prepared = PreparedChain(prepare_chain(root,**p.request).raw)
+        doc = prepared.document()
+        result = execute_chain(prepared)
+        assert validate_chain(prepared,result) and result['completed']
+        assert doc['slices'][0]['rows'][0]['firstOffset'] == 2
+        # Schedule evidence receives new local source IDs on update.
+        economics = {k:v for k,v in result.items() if k not in ('inputId','bundleId','resultId')}
+        assert result['trades'][0]['gross'] == 100
+        if not pad:
+            initial,original = doc,economics
+    assert economics == original and doc['slices'][0]['rows'] == initial['slices'][0]['rows']
+    assert doc['provenance']['generationId'] != initial['provenance']['generationId']
+    assert doc['provenance']['bundleId'] != initial['provenance']['bundleId']
+    assert doc['provenance']['readers'][0]['readerIdentity'] == initial['provenance']['readers'][0]['readerIdentity']
+    state = read(root/managed.STATE)
+    ac = state['instruments'][0]['acquisitions']
+    refs = [a['calendarSource'] for a in ac]
+    context = read(root/read(root/'manifest.json')['instruments'][0]['context'])
+    assert context['assurance']['sourceRefs'] == refs and len(refs)==3 and refs[0]!=refs[1]==refs[2]
+    reader, = doc['provenance']['readers']
+    assert reader['coverageSourceRefs'] == sorted(set(refs))
+    for bad in (refs,sorted(set(refs),reverse=True)):
+        reader['coverageSourceRefs'] = bad
+        with pytest.raises(AccountError,match='canonical reader refs'):
+            PreparedChain(meta.canonical(doc))
+    ac[2]['calendarSource'] = refs[0]
+    reseal(root,state)
+    with pytest.raises(DataError,match='assurance acquisition binding'):
+        managed.verify(root)
+
+
+@pytest.mark.parametrize('token,volume,tick', [
+    ('11669.3000000000001',1,116693),('11669.3',1,116693),('11669.31',1,None),('11669.31',0,None)])
+def test_b4_managed_normalized_positive_grid(tmp_path,token,volume,tick):
+    from ._moex_chain import Case, prepare_chain, execute_chain, validate_chain
+    from moex_execution import AccountError
+    from data_provider.moex_iss import Response
+
+    root = tmp_path/'pack'
+    req = request(tmp_path/'in',family='GL',secId='GLH0',end=T+2*STEP,daily=True)
+    row = minute(T+STEP,volume)
+    row.update(open=11669.3,close=11669.3,high=11670,low=11669)
+    venue = gl_transport([minute(T),row])
+    def transport(url,*args):
+        response = venue(url,*args)
+        if '/candles.json' not in url:
+            return response
+        raw = b''.join(response.chunks).replace(b'11669.3',token.encode())
+        return Response(url,200,{'content-length':str(len(raw))},[raw])
+
+    collect.collect(req,root,transport=transport,clock=Clock())
+    assert managed.verify(root)['integrity'] == 'verified'
+    sid = read(root/managed.STATE)['instruments'][0]['instrumentId']
+    view = data.load_slice(root,sid,start=T,end=T+2*STEP,timeframeMinutes=5)
+    assert view.base.iloc[1].open == float(token)
+    p = Case()
+    p.bundle['family'] = 'GL'
+    p.slots[0].update(seriesId=sid,secId='GLH0',tick='0.1',tickValue=10)
+    p.rules[0]['seriesId'] = p.x[0]['seriesId'] = sid
+    p.ds[0].update(instrumentId=sid,bandLow='11669.3',bandHigh='11669.3',stop='11660',target='11680')
+    p.x[0]['finalToken'] = '11671.68'
+    if volume and not tick:
+        with pytest.raises(AccountError,match='not exactly on grid'):
+            prepare_chain(root,**p.request)
+        return
+    prepared = prepare_chain(root,**p.request)
+    result = execute_chain(prepared)
+    assert validate_chain(prepared,result)
+    if tick:
+        assert result['fills'][0]['price'] == tick and result['finalEquity'] == 10238
+    else:
+        assert not result['fills']
+
+
+@pytest.mark.parametrize('sec,snapshot,last,prefix',[
+    ('GLU5','2025-09-18 18:50:00','2025-09-18 18:44:00',False),
+    ('GLU6','2026-09-17 19:00:00','2026-09-17 18:57:00',True)])
+def test_b3_gl_unfinished_retirement_is_unsupported(sec,snapshot,last,prefix):
+    from decimal import Decimal
+    from data_provider.moex_iss import civil
+    end = civil(snapshot)
+    start = end-2*STEP
+    day = snapshot[:10]
+    item = source(family='GL',secId=sec,count=0,spans=[phase(start,end)],scope=(start,end))
+    item['card'].update(maturity=day)
+    item['card']['dateEvidence'][1]['value'] = day
+    meta.validate_card(item['card'])
+    calendar = item['context']['calendar']
+    calendar['dates'][0]['tradingDate'] = day
+    borders = collect.borders_response(dict(borders=dict(columns=['begin','end','interval'],
+                                 data=[[day+' 00:00:00',last,1]])))
+    minutes = [(t,*([Decimal(100)]*4),2) for t in (start,civil(last))]
+    frame,cov,_,withheld,*_ = collect.convert(minutes,calendar,item['card'],start,end,borders,end+H)
+    assert list(frame.timestamp) == [start] and bool(withheld) == prefix
+    assert cov[-1] == dict(start=end-STEP,end=end,state='unknown',reason='unsupportedMinuteBorders')

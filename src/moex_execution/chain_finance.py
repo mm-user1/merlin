@@ -4,10 +4,10 @@ from datetime import date
 from math import gcd
 import re
 
-from data_provider.moex_manifest import dated_id
+from data_provider.moex_manifest import dated_id, matches_maturity
 from . import contracts as c
 
-PROFILES = {'MXI': ('0.05', 10, 50), 'CR': ('0.001', 1000, 100), 'Si': ('1', 1, 100)}
+PROFILES = {'MXI': ('0.05', 10, 50), 'CR': ('0.001', 1000, 100), 'Si': ('1', 1, 100), 'GL': ('0.1', 1, 10)}
 CAP = 10**9
 CHARGES = ('entry', 'ordinary', 'liquidation', 'synthetic', 'expiry')
 SLOT = 'seriesId secId listing maturity eligibleAt lastTradeEnd snapshotAt knownAt tick multiplier tickValue authority refs'
@@ -148,6 +148,7 @@ def roster(doc, start, raw):
         identity = dict(venue='MOEX', engine='futures', market='forts', board='RFUD',
                         **{k:s[k] for k in ('secId', 'listing', 'maturity')})
         c.require(s['listing'] <= s['maturity'] and dated_id(identity) == sid, 'dated identity')
+        c.require(matches_maturity(family, s['secId'], s['maturity']), 'GL maturity code')
         for k in ('eligibleAt', 'lastTradeEnd', 'snapshotAt', 'knownAt', 'multiplier', 'tickValue'):
             c.integer(s[k], k)
         c.require(tuple(s[k] for k in ('tick','multiplier','tickValue')) == PROFILES[family], 'profile units')

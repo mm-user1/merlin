@@ -14,8 +14,9 @@ STEP = 300_000
 MAX_JSON = 16 * 1024**2
 MAX_ITEMS = 100_000
 MAX_ROWS = 2_000_000
+COLLECTION_BINDING = re.compile(r"moex\.collection\.v3:([1-9][0-9]*):([0-9a-f]{64})")
 MAX_STAMP = 4_102_444_800_000  # 2100-01-01, checked before arithmetic/allocation
-UNITS = {"MXI": "indexPoints", "CR": "RUBPerCNY", "Si": "RUBPer1000USD", "BR": "USDPerBarrel"}
+UNITS = {"MXI": "indexPoints", "CR": "RUBPerCNY", "Si": "RUBPer1000USD", "BR": "USDPerBarrel", "GL": "RUBPerGram"}
 
 
 def fail(message, code="invalid_moex"):
@@ -101,6 +102,14 @@ def dated_id(card):
     return digest({k: card[k] for k in ("venue", "engine", "market", "board", "secId", "listing", "maturity")})
 
 
+def matches_maturity(family, sec_id, maturity):
+    """Check GL against an already validated ISO date. Other families keep explicit IDs."""
+    if family != "GL":
+        return True
+    code = {"03": "H", "06": "M", "09": "U", "12": "Z"}.get(maturity[5:7])
+    return code is not None and sec_id == "GL" + code + maturity[3]
+
+
 def validate_card(card):
     closed(card, "venue engine market board secId family listing maturity dateEvidence units financial", "instrument")
     require((card["venue"], card["engine"], card["market"], card["board"]) == ("MOEX", "futures", "forts", "RFUD"), "unsupported venue")
@@ -114,6 +123,7 @@ def validate_card(card):
         except ValueError:
             fail(key)
     require(card["listing"] <= card["maturity"], "listing after maturity")
+    require(matches_maturity(card["family"], card["secId"], card["maturity"]), "GL maturity code")
     require(card["units"] == {"price": UNITS[card["family"]], "volume": "contracts"}, "wrong units")
     evidence = sequence(card["dateEvidence"], "dateEvidence", 64)
     require(bool(evidence), "date provenance required")

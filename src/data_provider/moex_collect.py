@@ -22,7 +22,7 @@ from .manifest import write_text_atomic
 from .pack_lock import pack_guard
 from .errors import DataError, PendingError
 
-ASSETS={'MXI':'MXI','CR':'CNY','Si':'Si','BR':'BR'}
+ASSETS={'MXI':'MXI','CR':'CNY','Si':'Si','BR':'BR','GL':'GL'}
 DAY=86400000
 
 
@@ -97,6 +97,7 @@ def request_file(path, root, *, catalogue=False):
         meta.closed(row,'family secId listing maturity'+('' if catalogue else ' start end calendarPath calendarSha256'),'candidate')
         meta.require(row['family'] in ASSETS and type(row['secId']) is str and re.fullmatch(r'[A-Za-z0-9.-]{1,32}',row['secId']),'candidate family/SECID')
         iso_day(row['listing']);iso_day(row['maturity']);meta.require(row['listing']<=row['maturity'],'candidate lifetime')
+        meta.require(meta.matches_maturity(row['family'],row['secId'],row['maturity']),'GL maturity code')
         meta.require(row['secId'] not in seen,'duplicate RFUD source contract/alias');seen.add(row['secId'])
         entry={k:row[k] for k in ('family','secId','listing','maturity')}
         if not catalogue:
@@ -120,6 +121,14 @@ def validate_card_response(document, candidate):
     board=matches[0]
     meta.require(desc.get('SECID')==candidate['secId'] and desc.get('ASSETCODE')==ASSETS[candidate['family']],'dated card identity/family mismatch','source_conflict')
     meta.require(board['listed_from']==candidate['listing'] and desc.get('LSTDELDATE')==candidate['maturity'],'selected RFUD listing/maturity conflict','source_conflict')
+    if candidate['family']=='GL':
+        meta.require(desc.get('TYPE')=='futures' and desc.get('GROUP')=='futures_forts' and
+            desc.get('EXECTYPE')=='Расчетный' and desc.get('LOTSIZE')=='1' and
+            type(board.get('decimals')) is int and board['decimals']==1,'GL contract terms','source_conflict')
+        full=desc.get('UNIT') in ('В рублях за 1 грамм','В RUB за 1 грамм')
+        abbreviated=(desc.get('UNIT')=='RUB' and desc.get('FACEUNIT')=='RUB' and
+            (desc['SECID'],board['listed_from'],desc['LSTDELDATE'])==('GLU6','2025-09-10','2026-09-17'))
+        meta.require((full and desc.get('FACEUNIT','RUB')=='RUB') or abbreviated,'GL price unit','source_conflict')
     evidence=[]
     for kind,value,label in [('listing',board['listed_from'],'RFUD listed_from'),('maturity',desc['LSTDELDATE'],'description LSTDELDATE'),
         ('listing',desc.get('FRSTTRADE'),'description FRSTTRADE'),('historyStart',board['history_from'],'RFUD history_from'),
@@ -136,8 +145,13 @@ def borders_response(document):
     rows=[r for r in iss.table(document,'borders',('begin','end','interval')) if r['interval']==1 and type(r['interval']) is int]
     if len(rows)!=1:return None
     a,b=iss.civil(rows[0]['begin']),iss.civil(rows[0]['end'])
-    meta.require(a%60000==b%60000==0 and a<=b,'invalid minute-opening borders','source_error')
-    return a,b+60000
+    meta.require(a%60000==0 and a<=b,'invalid minute-opening borders','source_error')
+    if b%60000==0:
+        return a,b+60000
+    # MSK has a whole-hour offset. The entire labelled hour is uncertain.
+    meta.require(b%3600000==3599000,'invalid minute border end','source_error')
+    cap=b-3599000
+    return (a,cap) if a<cap else None
 
 
 def _minute_json(row):
@@ -526,7 +540,9 @@ def _operate(request_path,root,*,initial,transport=None,clock=None,progress=None
         meta.require(set(old_series)<=set(requested),'cannot drop existing series')
         policy=request['evidencePolicy']['dailyHistory']
         if old_state:meta.require(old_state['dailyHistory']==policy,'daily-history policy is frozen')
-        for ident,s in old_series.items():meta.require(requested[ident]['start']<=s['start'] and requested[ident]['end']>=s['end'],'cannot shrink managed history')
+        for ident,s in old_series.items():
+            meta.require(requested[ident]['family']==s['card']['family'],'cannot change managed family')
+            meta.require(requested[ident]['start']<=s['start'] and requested[ident]['end']>=s['end'],'cannot shrink managed history')
         client=_client or iss.Client(request['transport'],request['limits'],transport=transport,clock=clock,progress=progress)
         meta.require(client.options==request['transport'] and client.limits==request['limits'],'shared client policy mismatch')
         operation_start=client.operation_start()

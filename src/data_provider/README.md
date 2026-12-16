@@ -106,7 +106,7 @@ offline compatibility rules belong to the
 
 ## MOEX data foundation
 
-This separate reader handles dated RFUD futures prices for MXI/CR/Si/BR,
+This separate reader handles dated RFUD futures prices for MXI/CR/Si/BR/GL,
 not financial execution. It stays offline and does not infer historical completeness,
 create continuous contracts or dispatch through the legacy crypto APIs. Current
 Merlin, Strategy Lab and legacy Pattern Lab study/account routes reject its manifest with
@@ -164,7 +164,8 @@ not a performance certification.
   date. These selected bounds neither settle conflicting source dates nor certify
   intraday expiry, settlement or financial execution timing.
 - `units={price,volume}`: volume is `contracts`; price is `indexPoints` for MXI,
-  `RUBPerCNY` for CR, `RUBPer1000USD` for Si, `USDPerBarrel` for BR. These price
+  `RUBPerCNY` for CR, `RUBPer1000USD` for Si, `USDPerBarrel` for BR and
+  `RUBPerGram` for GL. These price
   units do not supply a lot multiplier, RUB valuation or settlement model.
   `financial={availability,references}` has availability unavailable/referenceOnly
   and source-reference strings. Neither value certifies executable accounts.
@@ -436,12 +437,23 @@ Catalogue uses schema `moex.catalogue-request.v1` and keys `schema, candidates,
 transport, limits`; collection uses `moex.collection-request.v1` and keys `schema,
 instruments, transport, limits, evidencePolicy`. Each candidate has exactly
 `family, secId, listing, maturity`. Collection entries additionally have `start,
-end, calendarPath, calendarSha256`. Roster size is 1–128. Families are MXI/CR/Si/BR;
+end, calendarPath, calendarSha256`. Roster size is 1–128. Families are MXI/CR/Si/BR/GL;
 SECID is case-sensitive. ISO listing/maturity must match RFUD board `listed_from`
 and description `LSTDELDATE`. Distinct FRSTTRADE/history/last-trade facts remain
 evidence; they do not replace selected identity or certify an intraday expiry clock.
 The disputed prefix before a later first-trade fact remains unavailable. Duplicate
-source SECIDs, including different listing aliases, are refused.
+source SECIDs, including different listing aliases, are refused. Updates retain
+the family of each stored dated ID, including unchanged siblings.
+
+Declare GL explicitly with asset GL. The quarterly SECID `GL[HMUZ][0-9]`
+must match the maturity month (March, June, September or December) and final
+year digit. Listing and maturity distinguish decades. Raw ISS cards require
+TYPE futures, GROUP futures_forts, EXECTYPE Расчетный, LOTSIZE string `1`
+and integer board decimals 1. Description UNIT is `В рублях за 1 грамм` or
+`В RUB за 1 грамм`. FACEUNIT must equal RUB when present. Only RFUD GLU6
+listed 2025-09-10 and maturing 2026-09-17 may use UNIT RUB with explicit
+FACEUNIT RUB. Full verification rechecks each acquisition's raw card.
+Normalized offline cards alone cannot establish those raw terms.
 
 Bounds are explicit, half-open, 5m-aligned UTC `YYYY-MM-DDTHH:MM:SSZ`. There is no
 latest/history/warmup default. Calendar files contain the existing v2 `calendar`
@@ -481,9 +493,15 @@ before clipping. Full 500-row pages advance by 495 and require exact five-record
 overlap. A short page requires an empty first-unseen offset and an unchanged tail
 repeat; an initially empty page is repeated. Missing tables, errors, changed tails
 and wrong-day rows are failures, never empty coverage. Inclusive minute-opening
-border ends gain one minute. Missing/ambiguous interval-1 borders leave source
-coverage unavailable. A supported bucket must be wholly within borders and closed
-at least two minutes before frozen acquisition time.
+border ends gain one minute. An interval-1 end exactly at HH:59:59 MSK
+instead excludes that whole hour, even on offline replay. Other nonzero
+seconds, reversed bounds and unaligned starts fail. Missing or ambiguous
+interval-1 rows and empty capped spans leave support unavailable.
+A bucket must fit wholly inside the envelope. Eligible time less than two
+minutes past bucket close at frozen operation time remains `partialTail`.
+Mature eligible time beyond support stays unknown with observed prefixes
+retained. A later print in a mature covered-empty bucket conflicts on overlap.
+The two-minute guard cannot guarantee publication.
 
 Minute volume is parsed from exact decimal tokens and summed with wide integers,
 then checked for int64 overflow on stored rows. Sparse opens, zero-volume observed
